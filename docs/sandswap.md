@@ -1,0 +1,201 @@
+# Sandswap egress integration
+
+This downstream fork integrates Sandswap's IPv6-carried sandbox identity
+(Carrier B) into agentgateway and ships a transparent IPv6 egress data plane:
+
+- Source IPv6 IID → `(deployment, agentId, sandfsId, epoch)` identity,
+  exposed to CEL as `source.sandswap`.
+- Transparent IPv6 TCP/UDP interception (TPROXY + original destination),
+  with SNI passthrough policy and UDP support for QUIC and DNS.
+- Dynamic per-identity policy fetched from a standalone policy service
+  (`crates/sandswap-policyd`); fail-closed default deny with built-in
+  metadata/loopback/link-local block list.
+- Sandswap logic lives in `crates/sandswap`; agentgateway core hooks are
+  limited to config parsing, `SourceContext.sandswap`, and starting the
+  runtime at gateway startup. Built-in agentgateway LLM/MCP routing is not
+  required and stays unused for egress.
+
+## Configuration
+
+Declare deployments (site prefix + IID template) and the egress data plane:
+
+```yaml
+config:
+  sandswap:
+    deployments:
+      - name: prod-a
+        prefix: fd00:5341:4e01::/48
+        iidTemplate: agent:32,sandfs:32
+      - name: prod-b
+        prefix: fd00:5341:4e02::/48
+        iidTemplate: deployment:16=42,agent:32,epoch:16
+    egress:
+      tcpPort: 15080          # TPROXY target for TCP (0 disables TCP)
+      udpPort: 15081          # TPROXY target for UDP/QUIC/DNS (0 disables UDP)
+      policy:
+        url: http://sandswap-policyd:18080
+        token: change-me      # optional bearer token
+        timeoutMs: 2000
+        cacheTtlSeconds: 30
+        negativeCacheTtlSeconds: 5
+      extraBlockedCidrs: ["10.0.0.0/8"]
+      sniSniffTimeoutMs: 3000
+      connectTimeoutMs: 10000
+      maxConnections: 10000
+      udpSessionIdleTimeoutMs: 60000
+```
+
+`iidTemplate` uses the same grammar and constraints as sandlot's
+`-iid-template` flag:
+
+- Fields are comma-separated `name:width`, laid out most-significant first,
+  and must total exactly 64 bits.
+- Known fields: `agent`, `sandfs`, `epoch`, `rand`, `deployment`.
+- `agent` and `sandfs` carry the identifier's 32-bit hex suffix verbatim and
+  must be exactly 32 bits wide. The gateway reconstructs full ids as
+  `agent-<8 lowercase hex>` and `sandfs-<8 lowercase hex>`.
+- `epoch` and `rand` may take any width.
+- `deployment` is an operator-assigned constant, written into the template as
+  `deployment:16=42`; its decoded bits must match the configured value.
+- Prefixes must be IPv6 CIDRs with a prefix length of at most 64 (the low 64
+  bits hold the IID).
+
+Multiple deployments may share a prefix when their templates are
+disambiguated by `deployment=...`; entries are tried in configuration order
+and the first matching deployment wins.
+
+The egress runtime only starts when `config.sandswap.egress` is present and
+enabled. Bind failures fail gateway startup (fail-closed).
+
+## Identity and CEL
+
+`source.sandswap` is present when a connection's source IPv6 address falls in
+a configured deployment prefix, its IID is not all-zero, and all `deployment`
+fields match. Only fields present in the template are populated:
+
+```cel
+source.sandswap.deployment == 42
+source.sandswap.agentId == "agent-1b2c3d4e"
+source.sandswap.sandfsId == "sandfs-abcdef01"
+source.sandswap.epoch == 4660
+```
+
+`source.sandswap` is absent for unidentified sources, including the guest's
+all-zero boot IID (`<subnet>::`) before mount and after unmount. Fields not
+present in the template are absent as well; use `has(source.sandswap)` /
+`has(source.sandswap.epoch)` to test presence. Existing agentgateway CEL
+policies and log fields can use it directly.
+
+## Dynamic policy service
+
+`crates/sandswap-policyd` is a standalone HTTP service:
+
+```bash
+cargo run -p sandswap-policyd -- \
+  --config docs/sandswap-policy.example.yaml \
+  --listen 127.0.0.1:18080 \
+  --token change-me   # optional; also read from SANDSWAP_POLICY_TOKEN
+```
+
+Endpoints:
+
+- `POST /v1/policy` — JSON body is the identity:
+  `{"deployment":42,"agentId":"agent-1b2c3d4e","sandfsId":"sandfs-abcdef01","epoch":7}`
+  (only fields present in the template are sent).
+- `GET /healthz` — readiness probe.
+
+The policy file is reloaded automatically when its mtime changes; a failed
+reload keeps serving the last good file. The first matching selector wins; if
+none matches, `default` is returned, else HTTP 404 (the gateway treats 404 as
+deny and caches it for `negativeCacheTtlSeconds`). Any policy-service error is
+fail-closed (deny).
+
+Policy document:
+
+```yaml
+policyId: agent-1b2c3d4e
+generation: 3
+ttlSeconds: 30
+defaultAction: deny
+rules:
+  - id: openai-https
+    action: allow
+    protocols: [tcp]
+    ports: [443]
+    sni: ["api.openai.com", "*.openai.com"]
+  - id: dns
+    action: allow
+    protocols: [udp, tcp]
+    ports: [53]
+    destinationCidrs: ["8.8.8.8/32", "2001:4860:4860::8888/128"]
+  - id: deny-example
+    action: deny
+    destinationCidrs: ["203.0.113.9/32"]
+```
+
+Rule semantics:
+
+- `protocols` empty matches TCP and UDP; `ports` empty matches any port;
+  `destinationCidrs` matches the original destination IP; `sni` matches the
+  sniffed TLS SNI (exact hostname, `*.example.com` suffix wildcard, or `*`).
+- **Deny rules override allow rules.** If no rule matches, `defaultAction`
+  applies (default: deny).
+- A rule with `sni` is a **TLS SNI passthrough** rule: on match, the gateway
+  dials the resolved SNI hostname at the original destination port (never the
+  client-chosen IP), and re-checks the resolved addresses against the blocked
+  CIDR list.
+- A rule without `sni` is an L4 rule: on match, the gateway dials the original
+  destination address (IPv4 or IPv6).
+- SNI rules never match UDP. QUIC/UDP 443 is denied unless an explicit UDP
+  rule allows it; DNS over UDP/TCP 53 requires an explicit rule.
+- Built-in blocked CIDRs (loopback, link-local, cloud metadata IPv4/IPv6,
+  multicast, unspecified) are always denied before policy evaluation.
+  `extraBlockedCidrs` adds deployment-specific blocks (cluster/storage ranges).
+
+## Deployment (centralized egress cluster)
+
+Sandswap hosts route the sandbox site prefix to the egress gateway cluster
+(ECMP/anycast; one flow lands on one gateway). The gateway node intercepts the
+prefix with TPROXY, preserving the original source (identity) and original
+destination:
+
+```bash
+sysctl -w net.ipv6.conf.all.forwarding=1
+ip -6 rule add fwmark 0x1 lookup 100
+ip -6 route add local ::/0 dev lo table 100
+
+nft add table inet sandswap_egress
+nft 'add chain inet sandswap_egress prerouting { type filter hook prerouting priority mangle; policy accept; }'
+nft 'add rule inet sandswap_egress prerouting ip6 saddr fd00:5341:4e01::/48 meta l4proto tcp meta mark set 0x1 tproxy ip6 to :15080 accept'
+nft 'add rule inet sandswap_egress prerouting ip6 saddr fd00:5341:4e01::/48 meta l4proto udp meta mark set 0x1 tproxy ip6 to :15081 accept'
+# Fail closed: any sandbox traffic not intercepted must not be forwarded.
+nft 'add chain inet sandswap_egress forward { type filter hook forward priority filter; policy accept; }'
+nft 'add rule inet sandswap_egress forward ip6 saddr fd00:5341:4e01::/48 drop'
+```
+
+Requirements:
+
+- The gateway must not SNAT sandbox traffic before interception; the source
+  address is the identity.
+- The site boundary must filter spoofed source addresses in the Sandswap site
+  prefix(es).
+- TPROXY socket options require `CAP_NET_ADMIN` (or root).
+- `agentgateway` must be configured with the same prefix and `iidTemplate` as
+  the sandlot hosts (`-network-backend=routed-ipv6`, `-iid-template`, egress
+  baseline on, `-require-egress-binding` in production).
+- Each UDP session uses an outbound socket from the gateway plus a transparent
+  reply socket bound to the original destination so replies reach the sandbox
+  with the expected source address.
+
+Current scope: L4 policy for TCP/UDP, TLS SNI passthrough, UDP/QUIC/DNS,
+dynamic policy service, default-deny and hard blocks. HTTPS MITM/HTTP L7
+inspection and credential injection are not part of this phase.
+
+## Notes
+
+- The identity is derived from the network source address; policies should
+  default-deny connections without a Sandswap identity.
+- `agent:32,sandfs:32` has no `epoch` field (the 64-bit IID is full). Use
+  `agent:32,epoch:32` or `agent:32,epoch:16,rand:16` when per-remount
+  freshness is required, or `sandfs:32,epoch:32` for per-SandFS freshness.
+- Run `cargo test -p sandswap -p sandswap-policyd` for unit tests.

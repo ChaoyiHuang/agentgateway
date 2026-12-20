@@ -919,6 +919,7 @@ impl Gateway {
 			tls.and_then(|t| t.src_identity.clone()),
 			unverified_workload,
 		);
+		src.sandswap = inputs.cfg.sandswap.identify(tcp.peer_addr.ip());
 		let dst = crate::cel::DestinationContext::from_tcp_connection(tcp);
 		// Surface CONNECT tunnel headers (captured in `terminate_connect_tunnel`) on
 		// the source context so request policies can reference `source.connectHeaders`.
@@ -1167,6 +1168,7 @@ impl Gateway {
 				.and_then(|tls| tls.src_identity.clone()),
 			unverified_workload,
 		);
+		source.sandswap = inputs.cfg.sandswap.identify(tcp.peer_addr.ip());
 		if let Some(headers) = stream.ext_mut().remove::<ConnectHeaders>() {
 			source.connect_headers = headers.0;
 		} else if let Some(existing) = stream.ext::<crate::cel::SourceContext>() {

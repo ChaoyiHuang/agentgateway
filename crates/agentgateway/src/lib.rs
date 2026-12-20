@@ -43,6 +43,7 @@ pub mod mcp;
 pub mod parse;
 pub mod proxy;
 pub mod resource_manager;
+pub use sandswap;
 pub mod serdes;
 pub mod state_manager;
 pub mod store;
@@ -229,6 +230,9 @@ pub struct RawConfig {
 
 	/// MCP gateway settings.
 	mcp: Option<RawMcpConfig>,
+
+	/// Sandswap IPv6 egress identity configuration.
+	sandswap: Option<crate::sandswap::RawSandswapConfig>,
 
 	/// Additional request headers whose values should be redacted from trace and debug output.
 	#[serde(default)]
@@ -818,6 +822,7 @@ pub struct Config {
 	pub backend: BackendConfig,
 	pub callouts: CalloutConfig,
 	pub mcp: McpConfig,
+	pub sandswap: crate::sandswap::SandswapConfig,
 	pub dynamic_ca_cert_cache: DynamicCaCertCacheConfig,
 	pub model_catalog: ModelCatalogConfig,
 }

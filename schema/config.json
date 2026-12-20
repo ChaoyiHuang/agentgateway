@@ -347,6 +347,17 @@
             }
           ]
         },
+        "sandswap": {
+          "description": "Sandswap IPv6 egress identity configuration.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSandswapConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sensitiveHeaders": {
           "description": "Additional request headers whose values should be redacted from trace and debug output.",
           "type": "array",
@@ -1157,6 +1168,206 @@
         }
       },
       "additionalProperties": false
+    },
+    "RawSandswapConfig": {
+      "description": "Raw `config.sandswap` section.",
+      "type": "object",
+      "properties": {
+        "deployments": {
+          "description": "Sandswap deployments whose egress source addresses carry identity in the IPv6 IID.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawSandswapDeployment"
+          }
+        },
+        "egress": {
+          "description": "Sandswap egress data plane configuration (transparent IPv6 interception).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSandswapEgress"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RawSandswapDeployment": {
+      "description": "One Sandswap deployment: the site prefix and IID template its hosts stamp.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Optional human-readable deployment name for diagnostics.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prefix": {
+          "description": "IPv6 site prefix containing sandbox source addresses, e.g. `fd00:5341:4e01::/48`.",
+          "type": "string"
+        },
+        "iidTemplate": {
+          "description": "IID layout, using sandlot's `-iid-template` grammar (e.g. `agent:32,sandfs:32`).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "prefix",
+        "iidTemplate"
+      ]
+    },
+    "RawSandswapEgress": {
+      "description": "Raw `config.sandswap.egress` section.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable the egress data plane. Defaults to true when this section is present.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "tcpPort": {
+          "description": "TCP transparent listener port; 0 disables TCP interception. Defaults to 15080.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": null
+        },
+        "udpPort": {
+          "description": "UDP (QUIC, DNS) transparent listener port; 0 disables UDP interception. Defaults to 15081.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": null
+        },
+        "policy": {
+          "description": "Dynamic policy service settings.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSandswapPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "extraBlockedCidrs": {
+          "description": "Additional destination CIDRs that are always denied, beyond the built-in\nmetadata / loopback / link-local block list.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "sniSniffTimeoutMs": {
+          "description": "Maximum time to wait for a TLS ClientHello before treating SNI as unknown, in ms. Default 3000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "connectTimeoutMs": {
+          "description": "Maximum time to establish an upstream TCP connection, in ms. Default 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "maxConnections": {
+          "description": "Maximum concurrent TCP connections. Default 10000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "udpSessionIdleTimeoutMs": {
+          "description": "UDP session idle timeout in ms. Default 60000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "RawSandswapPolicy": {
+      "description": "Raw dynamic policy service settings.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "Base URL of the policy service, e.g. `http://sandswap-policyd:18080`.",
+          "type": "string"
+        },
+        "token": {
+          "description": "Optional bearer token sent as `Authorization: Bearer <token>`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "timeoutMs": {
+          "description": "Policy fetch timeout in ms. Default 2000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "cacheTtlSeconds": {
+          "description": "Default cache TTL when the policy omits `ttlSeconds`, in seconds. Default 30.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "negativeCacheTtlSeconds": {
+          "description": "Negative cache TTL for denied/unknown identities or HTTP 404, in seconds. Default 5.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
     },
     "StringOrInt": {
       "type": [

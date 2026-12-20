@@ -23,6 +23,8 @@ members = [
     "crates/hbone",
     "crates/htpasswd-verify-fork",
     "crates/protos",
+    "crates/sandswap",
+    "crates/sandswap-policyd",
     "crates/xds",
     "crates/xtask",
 ]
@@ -61,6 +63,7 @@ agent-policy-cors = { path = "crates/policies/cors" }
 agent-pool = { path = "crates/pool" }
 agent-xds = { path = "crates/xds" }
 agentgateway = { path = "crates/agentgateway" }
+sandswap = { path = "crates/sandswap" }
 cel = { path = "crates/cel-fork/cel" }
 protos = { path = "crates/protos" }
 atomic_float = { version = "1.1.0", features = ["serde"] }

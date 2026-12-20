@@ -4324,6 +4324,7 @@ mod tests {
 						raw_port: 12345,
 						tls: None,
 						unverified_workload: None,
+						sandswap: None,
 						connect_headers: http::HeaderMap::new(),
 					}
 				))
@@ -4339,6 +4340,7 @@ mod tests {
 						raw_port: 12345,
 						tls: None,
 						unverified_workload: None,
+						sandswap: None,
 						connect_headers: http::HeaderMap::new(),
 					}
 				))
@@ -4354,6 +4356,7 @@ mod tests {
 						raw_port: 12345,
 						tls: None,
 						unverified_workload: None,
+						sandswap: None,
 						connect_headers: http::HeaderMap::new(),
 					}
 				))

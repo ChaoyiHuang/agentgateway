@@ -1,0 +1,361 @@
+//! Sandswap configuration: identity deployments and the egress runtime settings.
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use ipnet::{IpNet, Ipv6Net};
+
+use crate::identity::{IidTemplate, SandswapConfig, SandswapDeployment};
+
+/// Raw `config.sandswap` section.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RawSandswapConfig {
+	/// Sandswap deployments whose egress source addresses carry identity in the IPv6 IID.
+	#[serde(default)]
+	pub deployments: Vec<RawSandswapDeployment>,
+	/// Sandswap egress data plane configuration (transparent IPv6 interception).
+	#[serde(default)]
+	pub egress: Option<RawSandswapEgress>,
+}
+
+/// One Sandswap deployment: the site prefix and IID template its hosts stamp.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RawSandswapDeployment {
+	/// Optional human-readable deployment name for diagnostics.
+	#[serde(default)]
+	pub name: Option<String>,
+	/// IPv6 site prefix containing sandbox source addresses, e.g. `fd00:5341:4e01::/48`.
+	pub prefix: String,
+	/// IID layout, using sandlot's `-iid-template` grammar (e.g. `agent:32,sandfs:32`).
+	pub iid_template: String,
+}
+
+/// Raw `config.sandswap.egress` section.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RawSandswapEgress {
+	/// Enable the egress data plane. Defaults to true when this section is present.
+	#[serde(default)]
+	pub enabled: Option<bool>,
+	/// TCP transparent listener port; 0 disables TCP interception. Defaults to 15080.
+	#[serde(default)]
+	pub tcp_port: Option<u16>,
+	/// UDP (QUIC, DNS) transparent listener port; 0 disables UDP interception. Defaults to 15081.
+	#[serde(default)]
+	pub udp_port: Option<u16>,
+	/// Dynamic policy service settings.
+	#[serde(default)]
+	pub policy: Option<RawSandswapPolicy>,
+	/// Additional destination CIDRs that are always denied, beyond the built-in
+	/// metadata / loopback / link-local block list.
+	#[serde(default)]
+	pub extra_blocked_cidrs: Vec<String>,
+	/// Maximum time to wait for a TLS ClientHello before treating SNI as unknown, in ms. Default 3000.
+	#[serde(default)]
+	pub sni_sniff_timeout_ms: Option<u64>,
+	/// Maximum time to establish an upstream TCP connection, in ms. Default 10000.
+	#[serde(default)]
+	pub connect_timeout_ms: Option<u64>,
+	/// Maximum concurrent TCP connections. Default 10000.
+	#[serde(default)]
+	pub max_connections: Option<usize>,
+	/// UDP session idle timeout in ms. Default 60000.
+	#[serde(default)]
+	pub udp_session_idle_timeout_ms: Option<u64>,
+}
+
+/// Raw dynamic policy service settings.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RawSandswapPolicy {
+	/// Base URL of the policy service, e.g. `http://sandswap-policyd:18080`.
+	pub url: String,
+	/// Optional bearer token sent as `Authorization: Bearer <token>`.
+	#[serde(default)]
+	pub token: Option<String>,
+	/// Policy fetch timeout in ms. Default 2000.
+	#[serde(default)]
+	pub timeout_ms: Option<u64>,
+	/// Default cache TTL when the policy omits `ttlSeconds`, in seconds. Default 30.
+	#[serde(default)]
+	pub cache_ttl_seconds: Option<u64>,
+	/// Negative cache TTL for denied/unknown identities or HTTP 404, in seconds. Default 5.
+	#[serde(default)]
+	pub negative_cache_ttl_seconds: Option<u64>,
+}
+
+/// Parsed egress runtime configuration.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressConfig {
+	pub tcp_port: u16,
+	pub udp_port: u16,
+	pub policy_url: String,
+	#[serde(skip)]
+	pub policy_token: Option<String>,
+	#[serde(skip)]
+	pub policy_timeout: Duration,
+	#[serde(skip)]
+	pub policy_cache_ttl: Duration,
+	#[serde(skip)]
+	pub policy_negative_cache_ttl: Duration,
+	#[serde(skip)]
+	pub blocked_cidrs: Vec<IpNet>,
+	#[serde(skip)]
+	pub sni_sniff_timeout: Duration,
+	#[serde(skip)]
+	pub connect_timeout: Duration,
+	pub max_connections: usize,
+	#[serde(skip)]
+	pub udp_session_idle_timeout: Duration,
+}
+
+impl SandswapConfig {
+	pub fn parse(raw: Option<RawSandswapConfig>) -> anyhow::Result<Self> {
+		let raw = raw.unwrap_or_default();
+		let mut deployments = Vec::with_capacity(raw.deployments.len());
+		for (idx, deployment) in raw.deployments.into_iter().enumerate() {
+			let prefix_str = deployment.prefix.trim();
+			let prefix = Ipv6Net::from_str(prefix_str).with_context(|| {
+				format!("config.sandswap.deployments[{idx}].prefix: invalid IPv6 CIDR {prefix_str:?}")
+			})?;
+			if prefix.prefix_len() > 64 {
+				bail!(
+					"config.sandswap.deployments[{idx}].prefix: prefix length must be at most /64 (the low 64 bits hold the IID)"
+				);
+			}
+			let template_str = deployment.iid_template.trim();
+			let template = IidTemplate::parse(template_str)
+				.map_err(|e| anyhow!("config.sandswap.deployments[{idx}].iidTemplate: {e}"))?;
+			let name = deployment
+				.name
+				.map(|name| name.trim().to_string())
+				.filter(|name| !name.is_empty());
+			deployments.push(SandswapDeployment {
+				name,
+				prefix,
+				iid_template: template_str.to_string(),
+				template,
+			});
+		}
+		let egress = match raw.egress {
+			None => None,
+			Some(egress) if !egress.enabled.unwrap_or(true) => None,
+			Some(egress) => Some(EgressConfig::parse(egress, &deployments)?),
+		};
+		Ok(Self {
+			deployments,
+			egress,
+		})
+	}
+}
+
+impl EgressConfig {
+	fn parse(raw: RawSandswapEgress, deployments: &[SandswapDeployment]) -> anyhow::Result<Self> {
+		if deployments.is_empty() {
+			bail!("config.sandswap.egress requires at least one config.sandswap.deployments entry");
+		}
+		let tcp_port = raw.tcp_port.unwrap_or(15080);
+		let udp_port = raw.udp_port.unwrap_or(15081);
+		if tcp_port == 0 && udp_port == 0 {
+			bail!("config.sandswap.egress: tcpPort and udpPort cannot both be 0");
+		}
+		let policy = raw.policy.ok_or_else(|| {
+			anyhow!("config.sandswap.egress.policy is required (dynamic policy service URL)")
+		})?;
+		let url = policy.url.trim().to_string();
+		let parsed_url = reqwest::Url::parse(&url)
+			.with_context(|| format!("config.sandswap.egress.policy.url: invalid URL {url:?}"))?;
+		if !matches!(parsed_url.scheme(), "http" | "https") {
+			bail!(
+				"config.sandswap.egress.policy.url: unsupported scheme {:?} (want http or https)",
+				parsed_url.scheme()
+			);
+		}
+		let policy_token = policy
+			.token
+			.map(|token| token.trim().to_string())
+			.filter(|token| !token.is_empty());
+
+		let mut blocked_cidrs = default_blocked_cidrs();
+		for (idx, cidr) in raw.extra_blocked_cidrs.iter().enumerate() {
+			let cidr = cidr.trim();
+			let parsed = IpNet::from_str(cidr).with_context(|| {
+				format!("config.sandswap.egress.extraBlockedCidrs[{idx}]: invalid CIDR {cidr:?}")
+			})?;
+			if !blocked_cidrs.contains(&parsed) {
+				blocked_cidrs.push(parsed);
+			}
+		}
+
+		Ok(Self {
+			tcp_port,
+			udp_port,
+			policy_url: url,
+			policy_token,
+			policy_timeout: millis(
+				"config.sandswap.egress.policy.timeoutMs",
+				policy.timeout_ms,
+				2000,
+			)?,
+			policy_cache_ttl: seconds(
+				"config.sandswap.egress.policy.cacheTtlSeconds",
+				policy.cache_ttl_seconds,
+				30,
+			)?,
+			policy_negative_cache_ttl: seconds(
+				"config.sandswap.egress.policy.negativeCacheTtlSeconds",
+				policy.negative_cache_ttl_seconds,
+				5,
+			)?,
+			blocked_cidrs,
+			sni_sniff_timeout: millis(
+				"config.sandswap.egress.sniSniffTimeoutMs",
+				raw.sni_sniff_timeout_ms,
+				3000,
+			)?,
+			connect_timeout: millis(
+				"config.sandswap.egress.connectTimeoutMs",
+				raw.connect_timeout_ms,
+				10000,
+			)?,
+			max_connections: raw.max_connections.unwrap_or(10000).max(1),
+			udp_session_idle_timeout: millis(
+				"config.sandswap.egress.udpSessionIdleTimeoutMs",
+				raw.udp_session_idle_timeout_ms,
+				60000,
+			)?,
+		})
+	}
+}
+
+fn millis(field: &str, value: Option<u64>, default: u64) -> anyhow::Result<Duration> {
+	let value = value.unwrap_or(default);
+	if value == 0 {
+		bail!("{field} must be greater than 0");
+	}
+	Ok(Duration::from_millis(value))
+}
+
+fn seconds(field: &str, value: Option<u64>, default: u64) -> anyhow::Result<Duration> {
+	let value = value.unwrap_or(default);
+	if value == 0 {
+		bail!("{field} must be greater than 0");
+	}
+	Ok(Duration::from_secs(value))
+}
+
+/// Destination ranges that are always denied regardless of policy: loopback,
+/// link-local, cloud metadata endpoints, multicast and unspecified addresses.
+pub fn default_blocked_cidrs() -> Vec<IpNet> {
+	[
+		"0.0.0.0/8",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"100.100.100.200/32",
+		"169.254.170.2/32",
+		"224.0.0.0/4",
+		"240.0.0.0/4",
+		"255.255.255.255/32",
+		"::/128",
+		"::1/128",
+		"fe80::/10",
+		"ff00::/8",
+		"fd00:ec2::254/128",
+		"fd00:ec2::23/128",
+		"fd20:ce::254/128",
+	]
+	.into_iter()
+	.map(|cidr| {
+		cidr
+			.parse::<IpNet>()
+			.expect("built-in blocked CIDR is valid")
+	})
+	.collect()
+}
+
+/// Whether `ip` falls into a blocked CIDR.
+pub fn is_blocked(blocked: &[IpNet], ip: std::net::IpAddr) -> bool {
+	blocked.iter().any(|cidr| cidr.contains(&ip))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parses_egress_config() {
+		let raw: RawSandswapConfig = serde_json::from_value(serde_json::json!({
+			"deployments": [{
+				"name": "prod",
+				"prefix": "fd00:5341:4e01::/48",
+				"iidTemplate": "agent:32,sandfs:32"
+			}],
+			"egress": {
+				"policy": {"url": "http://127.0.0.1:18080", "token": "secret"},
+				"extraBlockedCidrs": ["10.0.0.0/8", "203.0.113.0/24"]
+			}
+		}))
+		.expect("raw config should parse");
+		let cfg = SandswapConfig::parse(Some(raw)).expect("config should parse");
+		let egress = cfg.egress.expect("egress config");
+		assert_eq!(egress.tcp_port, 15080);
+		assert_eq!(egress.udp_port, 15081);
+		assert_eq!(egress.policy_url, "http://127.0.0.1:18080");
+		assert_eq!(egress.policy_token.as_deref(), Some("secret"));
+		assert!(is_blocked(
+			&egress.blocked_cidrs,
+			"169.254.169.254".parse().unwrap()
+		));
+		assert!(is_blocked(
+			&egress.blocked_cidrs,
+			"10.1.2.3".parse().unwrap()
+		));
+		assert!(!is_blocked(
+			&egress.blocked_cidrs,
+			"8.8.8.8".parse().unwrap()
+		));
+	}
+
+	#[test]
+	fn rejects_invalid_egress_config() {
+		let raw: RawSandswapConfig = serde_json::from_value(serde_json::json!({
+			"deployments": [],
+			"egress": {"policy": {"url": "http://127.0.0.1:18080"}}
+		}))
+		.expect("raw config should parse");
+		assert!(SandswapConfig::parse(Some(raw)).is_err());
+
+		let raw: RawSandswapConfig = serde_json::from_value(serde_json::json!({
+			"deployments": [{"prefix": "fd00::/48", "iidTemplate": "agent:32,epoch:32"}],
+			"egress": {"policy": {"url": "ftp://bad"}}
+		}))
+		.expect("raw config should parse");
+		assert!(SandswapConfig::parse(Some(raw)).is_err());
+
+		let raw: RawSandswapConfig = serde_json::from_value(serde_json::json!({
+			"deployments": [{"prefix": "fd00::/48", "iidTemplate": "agent:32,epoch:32"}],
+			"egress": {"extraBlockedCidrs": ["not-a-cidr"], "policy": {"url": "http://x"}}
+		}))
+		.expect("raw config should parse");
+		assert!(SandswapConfig::parse(Some(raw)).is_err());
+	}
+
+	#[test]
+	fn disabled_egress_is_none() {
+		let raw: RawSandswapConfig = serde_json::from_value(serde_json::json!({
+			"deployments": [{"prefix": "fd00::/48", "iidTemplate": "agent:32,epoch:32"}],
+			"egress": {"enabled": false}
+		}))
+		.expect("raw config should parse");
+		let cfg = SandswapConfig::parse(Some(raw)).expect("config should parse");
+		assert!(cfg.egress.is_none());
+	}
+}

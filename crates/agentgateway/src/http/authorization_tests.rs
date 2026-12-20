@@ -190,6 +190,7 @@ fn test_network_authorization_allows_source_cidr() {
 		raw_port: 15000,
 		tls: None,
 		unverified_workload: None,
+		sandswap: None,
 		connect_headers: http::HeaderMap::new(),
 	};
 
@@ -215,6 +216,7 @@ fn test_network_authorization_deny_takes_precedence() {
 		raw_port: 15000,
 		tls: None,
 		unverified_workload: None,
+		sandswap: None,
 		connect_headers: http::HeaderMap::new(),
 	};
 

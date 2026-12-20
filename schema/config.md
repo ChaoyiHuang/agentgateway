@@ -100,6 +100,26 @@
 |`config.session.key`|string|The AES-256-GCM session protection key to be used for session tokens.<br>If not set, a key is generated when the config file or database is writable.<br>Set to `disabled` to leave sessions unencrypted.<br>For example, generated via `openssl rand -hex 32`.|
 |`config.mcp`|object|MCP gateway settings.|
 |`config.mcp.sessionTtl`|string|Time to live for MCP sessions before they are closed automatically. Defaults to 30 minutes.|
+|`config.sandswap`|object|Sandswap IPv6 egress identity configuration.|
+|`config.sandswap.deployments`|[]object|Sandswap deployments whose egress source addresses carry identity in the IPv6 IID.|
+|`config.sandswap.deployments[].name`|string|Optional human-readable deployment name for diagnostics.|
+|`config.sandswap.deployments[].prefix`|string|IPv6 site prefix containing sandbox source addresses, e.g. `fd00:5341:4e01::/48`.|
+|`config.sandswap.deployments[].iidTemplate`|string|IID layout, using sandlot's `-iid-template` grammar (e.g. `agent:32,sandfs:32`).|
+|`config.sandswap.egress`|object|Sandswap egress data plane configuration (transparent IPv6 interception).|
+|`config.sandswap.egress.enabled`|boolean|Enable the egress data plane. Defaults to true when this section is present.|
+|`config.sandswap.egress.tcpPort`|integer|TCP transparent listener port; 0 disables TCP interception. Defaults to 15080.|
+|`config.sandswap.egress.udpPort`|integer|UDP (QUIC, DNS) transparent listener port; 0 disables UDP interception. Defaults to 15081.|
+|`config.sandswap.egress.policy`|object|Dynamic policy service settings.|
+|`config.sandswap.egress.policy.url`|string|Base URL of the policy service, e.g. `http://sandswap-policyd:18080`.|
+|`config.sandswap.egress.policy.token`|string|Optional bearer token sent as `Authorization: Bearer <token>`.|
+|`config.sandswap.egress.policy.timeoutMs`|integer|Policy fetch timeout in ms. Default 2000.|
+|`config.sandswap.egress.policy.cacheTtlSeconds`|integer|Default cache TTL when the policy omits `ttlSeconds`, in seconds. Default 30.|
+|`config.sandswap.egress.policy.negativeCacheTtlSeconds`|integer|Negative cache TTL for denied/unknown identities or HTTP 404, in seconds. Default 5.|
+|`config.sandswap.egress.extraBlockedCidrs`|[]string|Additional destination CIDRs that are always denied, beyond the built-in<br>metadata / loopback / link-local block list.|
+|`config.sandswap.egress.sniSniffTimeoutMs`|integer|Maximum time to wait for a TLS ClientHello before treating SNI as unknown, in ms. Default 3000.|
+|`config.sandswap.egress.connectTimeoutMs`|integer|Maximum time to establish an upstream TCP connection, in ms. Default 10000.|
+|`config.sandswap.egress.maxConnections`|integer|Maximum concurrent TCP connections. Default 10000.|
+|`config.sandswap.egress.udpSessionIdleTimeoutMs`|integer|UDP session idle timeout in ms. Default 60000.|
 |`config.sensitiveHeaders`|[]string|Additional request headers whose values should be redacted from trace and debug output.|
 |`config.customFunctions`|string|Custom CEL functions available to all CEL expressions. These can define re-usable snippets that<br>can be used in any expressions.<br>Configure as a block string containing one or more definitions, for example:<br>`customFunctions: |`<br>`  isInternal() { request.headers["x-env"] == "internal" }`<br>`  this.joined(prefix, parts...) { prefix + this + parts.join("") }`|
 |`config.connectionTerminationDeadline`|string|Maximum time to wait for connections to close gracefully during shutdown.|

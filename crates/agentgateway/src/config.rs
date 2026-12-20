@@ -479,6 +479,8 @@ pub fn parse_config(
 	}
 
 	let hbone_defaults = agent_hbone::Config::default();
+	let sandswap =
+		crate::sandswap::SandswapConfig::parse(raw.sandswap).ctx("invalid config.sandswap")?;
 	Ok(crate::Config {
 		ipv6_enabled,
 		network: network.clone().into(),
@@ -654,6 +656,7 @@ pub fn parse_config(
 				.unwrap_or(crate::mcp::DEFAULT_SESSION_IDLE_TTL),
 		},
 		dynamic_ca_cert_cache,
+		sandswap,
 		model_catalog: crate::ModelCatalogConfig {
 			sources: model_catalog_sources,
 		},
@@ -1946,6 +1949,61 @@ config:
 		assert!(
 			crate::http::sessionpersistence::SessionState::decode(&encoded, &inline_encoder).is_err()
 		);
+	}
+
+	#[test]
+	fn parses_sandswap_deployments() {
+		let _env_lock = lock_env();
+		let config = parse_config(
+			r#"
+config:
+  sandswap:
+    deployments:
+      - name: prod-a
+        prefix: fd00:5341:4e01::/48
+        iidTemplate: agent:32,sandfs:32
+      - prefix: fd00:5341:4e02::/48
+        iidTemplate: deployment:16=42,agent:32,epoch:16
+"#
+			.to_string(),
+			None,
+		)
+		.expect("config should parse");
+		assert_eq!(config.sandswap.deployments.len(), 2);
+		assert_eq!(
+			config.sandswap.deployments[0].name.as_deref(),
+			Some("prod-a")
+		);
+		assert_eq!(
+			config.sandswap.deployments[0].iid_template,
+			"agent:32,sandfs:32"
+		);
+		assert_eq!(config.sandswap.deployments[1].name, None);
+		let identity = config
+			.sandswap
+			.identify("fd00:5341:4e02:1:2a:1b2c:3d4e:1234".parse().unwrap())
+			.expect("identity should resolve");
+		assert_eq!(identity.deployment, Some(42));
+		assert_eq!(identity.agent_id.as_deref(), Some("agent-1b2c3d4e"));
+		assert_eq!(identity.epoch, Some(0x1234));
+	}
+
+	#[test]
+	fn rejects_invalid_sandswap_config() {
+		let _env_lock = lock_env();
+		let err = parse_config(
+			r#"
+config:
+  sandswap:
+    deployments:
+      - prefix: fd00:5341:4e01::/48
+        iidTemplate: agent:16,sandfs:32
+"#
+			.to_string(),
+			None,
+		)
+		.expect_err("invalid template should fail");
+		assert!(err.to_string().contains("config.sandswap"), "{err}");
 	}
 
 	#[test]

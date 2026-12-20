@@ -189,6 +189,8 @@ pub async fn run_with_ui_assets(
 	};
 
 	let gw = proxy::Gateway::new(Arc::new(pi), drain_rx.clone());
+	let sandswap_runtime =
+		crate::sandswap::Runtime::bind(config.sandswap.clone()).context("sandswap egress runtime")?;
 
 	// Wait for telemetry to flush before shutting down
 	let (telemetry_flushed, wait_telemetry_flushed) = tokio::sync::oneshot::channel::<()>();
@@ -206,6 +208,15 @@ pub async fn run_with_ui_assets(
 			Ok(())
 		}),
 	})?;
+
+	// Run the Sandswap egress runtime (transparent IPv6 L4/SNI/UDP) when configured.
+	if let Some(runtime) = sandswap_runtime {
+		let sandswap_drain = drain_rx.clone();
+		data_plane_pool.send(DataPlaneTask {
+			block_shutdown: true,
+			fut: Box::pin(async move { runtime.run(sandswap_drain).await }),
+		})?;
+	}
 
 	drop(proxy_task);
 

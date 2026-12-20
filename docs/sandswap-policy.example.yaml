@@ -1,0 +1,30 @@
+# Example policy file for sandswap-policyd.
+# Selectors are evaluated in order; the first match wins.
+# Omitted selector fields match any value; agentId/sandfsId "*" matches any present id.
+default:
+  policyId: default-deny
+  ttlSeconds: 30
+  defaultAction: deny
+  rules: []
+selectors:
+  - deployment: 42
+    agentId: agent-1b2c3d4e
+    policy:
+      policyId: agent-1b2c3d4e
+      generation: 1
+      ttlSeconds: 30
+      defaultAction: deny
+      rules:
+        - id: openai-https
+          action: allow
+          protocols: [tcp]
+          ports: [443]
+          sni: ["api.openai.com", "*.openai.com"]
+        - id: dns
+          action: allow
+          protocols: [udp, tcp]
+          ports: [53]
+          destinationCidrs: ["8.8.8.8/32", "2001:4860:4860::8888/128"]
+        - id: deny-example
+          action: deny
+          destinationCidrs: ["203.0.113.9/32"]

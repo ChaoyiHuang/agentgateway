@@ -318,6 +318,14 @@ pub struct SourceContext {
 	/// authors should prefer `source.identity.*` for trust-sensitive checks.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub unverified_workload: Option<WorkloadContext>,
+	/// Sandswap sandbox identity decoded from the source IPv6 IID, when the
+	/// source address matches a configured `config.sandswap.deployments` entry.
+	///
+	/// Absent for unidentified sources (outside every configured site prefix,
+	/// all-zero boot IID, or mismatched deployment bits). Policies should
+	/// default-deny connections without a Sandswap identity.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sandswap: Option<crate::sandswap::SandswapIdentity>,
 	/// HTTP CONNECT request headers, when this stream originated from a CONNECT
 	/// tunnel. Empty otherwise. Exposed in CEL as `source.connectHeaders`, which
 	/// supports the same accessors as `request.headers` (indexing, `join()`,
@@ -383,6 +391,7 @@ impl SourceContext {
 			raw_port: raw_peer_addr.port(),
 			tls,
 			unverified_workload,
+			sandswap: None,
 			connect_headers: http::HeaderMap::new(),
 		}
 	}
@@ -2568,6 +2577,7 @@ pub fn full_example_executor() -> ExecutorSerde {
 				namespace: "ns-1".into(),
 				service_account: "sa-1".into(),
 			}),
+			sandswap: None,
 			connect_headers: http::HeaderMap::from_iter([(
 				http::HeaderName::from_static("x-custom-header"),
 				http::HeaderValue::from_static("custom-value"),

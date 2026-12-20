@@ -169,6 +169,11 @@
 |`source.unverifiedWorkload.name`|string|The pod name of the source workload.|
 |`source.unverifiedWorkload.namespace`|string|The namespace of the source workload.|
 |`source.unverifiedWorkload.serviceAccount`|string|The service account of the source workload.|
+|`source.sandswap`|object|Sandswap sandbox identity decoded from the source IPv6 IID, when the<br>source address matches a configured `config.sandswap.deployments` entry.<br><br>Absent for unidentified sources (outside every configured site prefix,<br>all-zero boot IID, or mismatched deployment bits). Policies should<br>default-deny connections without a Sandswap identity.|
+|`source.sandswap.deployment`|integer|Operator-assigned deployment number when the template has a `deployment` field.|
+|`source.sandswap.agentId`|string|Full agent id (`agent-<8 hex>`) when the template has an `agent` field.|
+|`source.sandswap.sandfsId`|string|Full SandFS id (`sandfs-<8 hex>`) when the template has a `sandfs` field.|
+|`source.sandswap.epoch`|integer|Low bits of the mount epoch when the template has an `epoch` field.|
 |`source.connectHeaders`|object|HTTP CONNECT request headers, when this stream originated from a CONNECT<br>tunnel. Empty otherwise. Exposed in CEL as `source.connectHeaders`, which<br>supports the same accessors as `request.headers` (indexing, `join()`,<br>`split()`, etc.).<br><br>CONNECT headers are client-supplied and unauthenticated at the transport<br>layer, so trust decisions should validate the values (e.g. signature or<br>issuer checks) rather than trusting header presence alone.|
 |`destination`|object|`destination` contains attributes about the downstream request destination at agentgateway.|
 |`destination.address`|string|The IP address of the downstream request destination at agentgateway.|

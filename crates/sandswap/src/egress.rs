@@ -1,0 +1,193 @@
+//! Sandswap egress runtime: transparent IPv6 TCP/UDP interception, identity
+//! resolution, dynamic policy enforcement and SNI passthrough.
+
+use std::sync::Arc;
+
+use agent_core::drain::DrainWatcher;
+use ipnet::IpNet;
+use tokio::task::JoinSet;
+
+use crate::config::EgressConfig;
+use crate::identity::{SandswapConfig, SandswapIdentity};
+use crate::net;
+use crate::policy::{Decision, DialTarget, FlowInfo, PolicyClient, Protocol};
+use crate::{tcp, udp};
+
+/// Shared state used by the TCP and UDP data planes.
+#[derive(Clone)]
+pub struct EgressContext {
+	pub(crate) cfg: Arc<EgressConfig>,
+	pub(crate) identities: Arc<SandswapConfig>,
+	pub(crate) policy: PolicyClient,
+}
+
+impl EgressContext {
+	pub(crate) fn is_blocked(&self, ip: std::net::IpAddr) -> bool {
+		crate::config::is_blocked(&self.cfg.blocked_cidrs, ip)
+	}
+
+	pub(crate) fn identify(&self, peer: std::net::IpAddr) -> Option<SandswapIdentity> {
+		self.identities.identify(peer)
+	}
+
+	/// Resolve policy for `identity` and evaluate `flow`. Any policy-service
+	/// failure is fail-closed (returns `Err`).
+	pub(crate) async fn authorize(
+		&self,
+		identity: &SandswapIdentity,
+		flow: FlowInfo<'_>,
+	) -> Result<(DialTarget, String), String> {
+		let policy = match self.policy.policy_for(identity).await {
+			Ok(Some(policy)) => policy,
+			Ok(None) => return Err("no policy for identity".to_string()),
+			Err(e) => return Err(format!("policy lookup failed: {e}")),
+		};
+		match policy.evaluate(&flow) {
+			Decision::Allow { rule, target } => Ok((target, rule)),
+			Decision::Deny { rule, reason } => Err(format!(
+				"denied by policy {:?}: {reason} (rule {rule:?})",
+				policy.policy_id
+			)),
+		}
+	}
+}
+
+/// Bound Sandswap egress runtime. Sockets are bound synchronously in `bind`
+/// so configuration/bind failures fail gateway startup (fail-closed).
+pub struct Runtime {
+	ctx: EgressContext,
+	tcp_listener: Option<std::net::TcpListener>,
+	udp_listener: Option<std::net::UdpSocket>,
+}
+
+impl Runtime {
+	/// Bind transparent IPv6 sockets for the configured egress runtime.
+	/// Returns `Ok(None)` when `config.sandswap.egress` is absent or disabled.
+	pub fn bind(cfg: SandswapConfig) -> anyhow::Result<Option<Self>> {
+		let SandswapConfig {
+			deployments,
+			egress,
+		} = cfg;
+		let Some(egress) = egress else {
+			return Ok(None);
+		};
+		let tcp_listener = if egress.tcp_port != 0 {
+			Some(
+				net::create_transparent_tcp_listener(egress.tcp_port)
+					.with_context_anyhow("bind sandswap TCP transparent listener")?,
+			)
+		} else {
+			None
+		};
+		let udp_listener = if egress.udp_port != 0 {
+			Some(
+				net::create_transparent_udp_listener(egress.udp_port)
+					.with_context_anyhow("bind sandswap UDP transparent listener")?,
+			)
+		} else {
+			None
+		};
+		let policy = PolicyClient::new(&egress)?;
+		let identities = Arc::new(SandswapConfig {
+			deployments,
+			egress: None,
+		});
+		let cfg = Arc::new(egress);
+		Ok(Some(Self {
+			ctx: EgressContext {
+				cfg,
+				identities,
+				policy,
+			},
+			tcp_listener,
+			udp_listener,
+		}))
+	}
+
+	/// Run until the drain signal is received or a listener fails.
+	pub async fn run(self, drain: DrainWatcher) -> anyhow::Result<()> {
+		let mut tasks = JoinSet::new();
+		if let Some(listener) = self.tcp_listener {
+			let ctx = self.ctx.clone();
+			let drain = drain.clone();
+			tasks.spawn(async move { tcp::run(listener, ctx, drain).await });
+		}
+		if let Some(listener) = self.udp_listener {
+			let ctx = self.ctx.clone();
+			let drain = drain.clone();
+			tasks.spawn(async move { udp::run(listener, ctx, drain).await });
+		}
+		let mut result: anyhow::Result<()> = Ok(());
+		while let Some(joined) = tasks.join_next().await {
+			match joined {
+				Ok(Ok(())) => {},
+				Ok(Err(e)) => {
+					tracing::error!("sandswap egress listener failed: {e:#}");
+					result = Err(e);
+					tasks.abort_all();
+					break;
+				},
+				Err(e) if e.is_cancelled() => {},
+				Err(e) => {
+					tracing::error!("sandswap egress task join error: {e}");
+					result = Err(anyhow::anyhow!("sandswap egress task join error: {e}"));
+				},
+			}
+		}
+		result
+	}
+}
+
+/// Minimal extension trait so we can add context without importing anyhow in every module.
+trait ContextAnyhow<T> {
+	fn with_context_anyhow(self, msg: &'static str) -> anyhow::Result<T>;
+}
+
+impl<T, E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static> ContextAnyhow<T>
+	for Result<T, E>
+{
+	fn with_context_anyhow(self, msg: &'static str) -> anyhow::Result<T> {
+		self.map_err(|e| anyhow::anyhow!("{msg}: {e}"))
+	}
+}
+
+/// Helper used by TCP/UDP modules for resolving dial targets.
+pub(crate) async fn dial_hostname(
+	host: &str,
+	port: u16,
+	timeout: std::time::Duration,
+	blocked: &[IpNet],
+) -> anyhow::Result<tokio::net::TcpStream> {
+	let deadline = tokio::time::Instant::now() + timeout;
+	let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+		.await
+		.map_err(|_| anyhow::anyhow!("DNS lookup timeout for {host}"))?
+		.map_err(|e| anyhow::anyhow!("DNS lookup failed for {host}: {e}"))?;
+	let mut last_err: Option<anyhow::Error> = None;
+	for addr in lookup {
+		if crate::config::is_blocked(blocked, addr.ip()) {
+			tracing::debug!(%addr, %host, "sandswap egress denied resolved blocked address");
+			continue;
+		}
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if remaining.is_zero() {
+			last_err = Some(anyhow::anyhow!("connect timeout for {host}"));
+			break;
+		}
+		match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(addr)).await {
+			Ok(Ok(stream)) => return Ok(stream),
+			Ok(Err(e)) => last_err = Some(e.into()),
+			Err(_) => {
+				last_err = Some(anyhow::anyhow!("connect timeout for {host}"));
+				break;
+			},
+		}
+	}
+	Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no address resolved for {host}")))
+}
+
+/// Helper `Protocol` alias to keep module imports small.
+#[allow(dead_code)]
+pub(crate) fn _protocol_tcp() -> Protocol {
+	Protocol::Tcp
+}

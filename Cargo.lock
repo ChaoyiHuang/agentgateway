@@ -356,6 +356,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-symcrypt",
+ "sandswap",
  "schemars 1.2.1",
  "secrecy",
  "serde",
@@ -6591,6 +6592,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandswap"
+version = "0.0.0"
+dependencies = [
+ "agent-core",
+ "anyhow",
+ "cel",
+ "ipnet",
+ "libc",
+ "reqwest 0.13.5",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tracing",
+ "vector-map",
+]
+
+[[package]]
+name = "sandswap-policyd"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "sandswap",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tokio",
 ]
 
 [[package]]
