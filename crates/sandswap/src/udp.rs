@@ -63,7 +63,7 @@ pub(crate) async fn run(
 					debug!(src = %dg.src, "sandswap UDP denied: unidentified source address");
 					continue;
 				};
-				if ctx.is_blocked(dst.ip()) {
+				if ctx.is_blocked(dst.ip()) || !ctx.dns_allowed(dst) {
 					Metrics::inc(&ctx.metrics.udp_denied_total);
 					crate::sandswap_audit!(
 						ctx,
@@ -178,6 +178,18 @@ pub(crate) async fn run(
 					sessions.retain(|_, tx| !tx.is_closed());
 				}
 			},
+		}
+	}
+	drop(sessions);
+	let deadline = tokio::time::Instant::now() + ctx.cfg.drain_timeout;
+	while !tasks.is_empty() {
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if remaining.is_zero() {
+			break;
+		}
+		tokio::select! {
+			_ = tasks.join_next() => {},
+			_ = tokio::time::sleep(remaining) => break,
 		}
 	}
 	tasks.abort_all();

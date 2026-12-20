@@ -17,6 +17,7 @@ use crate::config::MitmConfig;
 pub struct Mitm {
 	issuer: Issuer<'static, KeyPair>,
 	client_config: Arc<rustls::ClientConfig>,
+	client_config_h1: Arc<rustls::ClientConfig>,
 	leaf_ttl: Duration,
 	cache_capacity: usize,
 	cache: Mutex<HashMap<String, CachedLeaf>>,
@@ -56,14 +57,44 @@ impl Mitm {
 		if roots.is_empty() {
 			bail!("no root certificates available for upstream TLS verification");
 		}
-		let mut client_config = rustls::ClientConfig::builder()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
-		client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+		let client_auth = match (&cfg.client_cert_file, &cfg.client_key_file) {
+			(Some(cert_path), Some(key_path)) => {
+				let cert_pem = std::fs::read_to_string(cert_path)
+					.with_context(|| format!("read upstream client certificate {}", cert_path.display()))?;
+				let key_pem = std::fs::read_to_string(key_path)
+					.with_context(|| format!("read upstream client key {}", key_path.display()))?;
+				let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+					.collect::<Result<Vec<_>, _>>()
+					.context("parse upstream client certificate")?;
+				if certs.is_empty() {
+					bail!("upstream client certificate file contains no certificates");
+				}
+				let key =
+					PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse upstream client key")?;
+				Some((certs, key))
+			},
+			(None, None) => None,
+			_ => bail!("clientCertFile and clientKeyFile must be set together"),
+		};
+		let build_client_config = |alpn: Vec<Vec<u8>>| -> anyhow::Result<Arc<rustls::ClientConfig>> {
+			let builder = rustls::ClientConfig::builder().with_root_certificates(roots.clone());
+			let builder = match &client_auth {
+				Some((certs, key)) => builder
+					.with_client_auth_cert(certs.clone(), key.clone_key())
+					.context("build upstream TLS client auth config")?,
+				None => builder.with_no_client_auth(),
+			};
+			let mut config = builder;
+			config.alpn_protocols = alpn;
+			Ok(Arc::new(config))
+		};
+		let client_config = build_client_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+		let client_config_h1 = build_client_config(vec![b"http/1.1".to_vec()])?;
 
 		Ok(Self {
 			issuer,
-			client_config: Arc::new(client_config),
+			client_config,
+			client_config_h1,
 			leaf_ttl: cfg.leaf_ttl,
 			cache_capacity: cfg.cache_capacity.max(1),
 			cache: Mutex::new(HashMap::new()),
@@ -72,6 +103,11 @@ impl Mitm {
 
 	pub fn client_config(&self) -> Arc<rustls::ClientConfig> {
 		self.client_config.clone()
+	}
+
+	/// HTTP/1.1-only upstream client config, used for Upgrade tunnels.
+	pub fn client_config_h1(&self) -> Arc<rustls::ClientConfig> {
+		self.client_config_h1.clone()
 	}
 
 	/// Server TLS configuration for `sni`, generating and caching a leaf
@@ -128,7 +164,7 @@ impl Mitm {
 			.with_no_client_auth()
 			.with_single_cert(vec![cert_der], key_der)
 			.context("build MITM server config")?;
-		server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+		server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 		Ok(Arc::new(server_config))
 	}
 }
@@ -168,6 +204,8 @@ mod tests {
 			leaf_ttl: Duration::from_secs(60),
 			cache_capacity: 4,
 			upstream_ca_cert_file: None,
+			client_cert_file: None,
+			client_key_file: None,
 		})
 		.expect("MITM should build");
 		let first = mitm.server_config("api.example.com").unwrap();

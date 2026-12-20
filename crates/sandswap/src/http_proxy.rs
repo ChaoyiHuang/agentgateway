@@ -1,23 +1,23 @@
 //! Intercepted HTTP/HTTPS proxying with per-request policy and header effects.
 
-use std::convert::Infallible;
-use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use http::header::{
 	CONNECTION, HOST, HeaderMap, HeaderName, HeaderValue, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
-use http::{Request, Response, StatusCode, Uri, Version};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::client::conn::http1 as client_http1;
-use hyper::server::conn::http1 as server_http1;
+use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use std::convert::Infallible;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
@@ -48,8 +48,19 @@ struct HttpProxy {
 	mitm: Option<Arc<Mitm>>,
 }
 
+struct ForwardRequest {
+	method: Method,
+	headers: HeaderMap,
+	path_and_query: String,
+	authority_with_port: Option<String>,
+	body: Incoming,
+	client_version: Version,
+	client_upgrade: Option<OnUpgrade>,
+	upgrade_requested: bool,
+}
+
 /// Terminate TLS with a dynamically issued certificate for `sni` and proxy
-/// the decrypted HTTP/1.1 requests upstream over TLS.
+/// the decrypted HTTP requests upstream over TLS.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_tls(
 	downstream: TcpStream,
@@ -89,7 +100,7 @@ pub(crate) async fn serve_tls(
 	serve_connection(tls, state).await
 }
 
-/// Proxy plaintext HTTP/1.1 requests and dial the original destination.
+/// Proxy plaintext HTTP requests and dial the original destination.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_plain(
 	downstream: TcpStream,
@@ -114,16 +125,17 @@ pub(crate) async fn serve_plain(
 
 async fn serve_connection<S>(stream: S, state: HttpProxy) -> anyhow::Result<()>
 where
-	S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+	S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
 {
 	let service = service_fn(move |req| {
 		let state = state.clone();
 		async move { Ok::<_, Infallible>(state.handle(req).await) }
 	});
-	server_http1::Builder::new()
-		.serve_connection(TokioIo::new(stream), service)
+	let builder = auto::Builder::new(TokioExecutor::new());
+	builder
+		.serve_connection_with_upgrades(TokioIo::new(stream), service)
 		.await
-		.context("HTTP inspection connection")?;
+		.map_err(|e| anyhow!("HTTP inspection connection: {e}"))?;
 	Ok(())
 }
 
@@ -133,26 +145,22 @@ impl HttpProxy {
 		text_response(status, message)
 	}
 
-	async fn handle(&self, req: Request<Incoming>) -> Response<ProxyBody> {
+	async fn handle(&self, mut req: Request<Incoming>) -> Response<ProxyBody> {
 		Metrics::inc(&self.ctx.metrics.http_requests_total);
-		let (parts, body) = req.into_parts();
-		// Upgrade/WebSocket tunnels are not supported through HTTP inspection.
-		if parts.headers.contains_key(UPGRADE)
-			|| parts
-				.headers
-				.get_all(CONNECTION)
-				.iter()
-				.filter_map(|value| value.to_str().ok())
-				.any(|value| {
-					value
-						.split(',')
-						.any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-				}) {
+		let upgrade_requested = is_upgrade_request(&req);
+		let client_version = req.version();
+		if upgrade_requested && client_version == Version::HTTP_2 {
 			return self.deny(
 				StatusCode::FORBIDDEN,
-				"sandswap egress: upgrades are not supported",
+				"sandswap egress: HTTP/2 upgrades are not supported",
 			);
 		}
+		let client_upgrade = if upgrade_requested {
+			Some(hyper::upgrade::on(&mut req))
+		} else {
+			None
+		};
+		let (parts, body) = req.into_parts();
 		let (authority, authority_with_port) = request_authority(&parts);
 		let Some(authority) = authority else {
 			return self.deny(StatusCode::BAD_REQUEST, "sandswap egress: missing Host");
@@ -184,6 +192,18 @@ impl HttpProxy {
 			);
 			return self.deny(StatusCode::FORBIDDEN, "sandswap egress denied");
 		};
+		let Some(effects) = self.policy.rule_effects(&rule) else {
+			return self.deny(
+				StatusCode::FORBIDDEN,
+				"sandswap egress denied: unknown rule",
+			);
+		};
+		if upgrade_requested && !effects.allow_upgrades {
+			return self.deny(
+				StatusCode::FORBIDDEN,
+				"sandswap egress: upgrade not allowed by policy",
+			);
+		}
 		crate::sandswap_audit!(
 			self.ctx,
 			protocol = "http",
@@ -195,6 +215,7 @@ impl HttpProxy {
 			path = %parts.uri.path(),
 			authority = %authority,
 			rule = %rule,
+			upgrade = upgrade_requested,
 			decision = "allow",
 			"sandswap egress decision"
 		);
@@ -215,15 +236,9 @@ impl HttpProxy {
 				"sandswap egress denied: rule mode mismatch",
 			);
 		}
-		let Some(effects) = self.policy.rule_effects(&rule) else {
-			return self.deny(
-				StatusCode::FORBIDDEN,
-				"sandswap egress denied: unknown rule",
-			);
-		};
 
 		let mut headers = parts.headers.clone();
-		sanitize_hop_by_hop(&mut headers);
+		sanitize_hop_by_hop(&mut headers, upgrade_requested);
 		for (name, value) in &effects.set_headers {
 			headers.insert(name.clone(), value.clone());
 		}
@@ -242,8 +257,8 @@ impl HttpProxy {
 			headers.insert(credential.header.clone(), credential.value.clone());
 		}
 		if !headers.contains_key(HOST)
-			&& let Some(authority) = authority_with_port
-			&& let Ok(value) = HeaderValue::from_str(&authority)
+			&& let Some(authority) = authority_with_port.as_ref()
+			&& let Ok(value) = HeaderValue::from_str(authority)
 		{
 			headers.insert(HOST, value);
 		}
@@ -251,22 +266,24 @@ impl HttpProxy {
 			.uri
 			.path_and_query()
 			.map(|value| value.as_str())
-			.unwrap_or("/");
-		let uri = match path_and_query.parse::<Uri>() {
-			Ok(uri) => uri,
-			Err(_) => {
-				return self.deny(StatusCode::BAD_REQUEST, "sandswap egress: invalid URI");
-			},
+			.unwrap_or("/")
+			.to_string();
+		if path_and_query.parse::<Uri>().is_err() {
+			return self.deny(StatusCode::BAD_REQUEST, "sandswap egress: invalid URI");
+		}
+		let fwd = ForwardRequest {
+			method: parts.method,
+			headers,
+			path_and_query,
+			authority_with_port,
+			body,
+			client_version,
+			client_upgrade,
+			upgrade_requested,
 		};
-		let mut upstream_req = Request::new(body);
-		*upstream_req.method_mut() = parts.method;
-		*upstream_req.version_mut() = Version::HTTP_11;
-		*upstream_req.uri_mut() = uri;
-		*upstream_req.headers_mut() = headers;
-
 		let result = match &self.upstream {
-			Upstream::Tls { host, port } => self.forward_tls(upstream_req, host, *port).await,
-			Upstream::Plain { addr } => self.forward_plain(upstream_req, *addr).await,
+			Upstream::Tls { host, port } => self.forward_tls(fwd, host, *port).await,
+			Upstream::Plain { addr } => self.forward_plain(fwd, *addr).await,
 		};
 		match result {
 			Ok(response) => response,
@@ -279,7 +296,7 @@ impl HttpProxy {
 
 	async fn forward_tls(
 		&self,
-		req: Request<Incoming>,
+		fwd: ForwardRequest,
 		host: &str,
 		port: u16,
 	) -> anyhow::Result<Response<ProxyBody>> {
@@ -293,59 +310,155 @@ impl HttpProxy {
 		let mitm = self.mitm.as_ref().context("MITM is not configured")?;
 		let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
 			.map_err(|e| anyhow!("invalid upstream SNI host {host}: {e}"))?;
+		let client_config = if fwd.upgrade_requested {
+			mitm.client_config_h1()
+		} else {
+			mitm.client_config()
+		};
 		let tls = tokio::time::timeout(
 			self.ctx.cfg.connect_timeout,
-			tokio_rustls::TlsConnector::from(mitm.client_config()).connect(server_name, tcp),
+			tokio_rustls::TlsConnector::from(client_config).connect(server_name, tcp),
 		)
 		.await
 		.map_err(|_| anyhow!("upstream TLS handshake timeout"))?
 		.context("upstream TLS handshake")?;
-		self.forward_over(tls, req).await
+		let is_h2 = !fwd.upgrade_requested && tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+		self.forward_over(tls, fwd, is_h2, true).await
 	}
 
 	async fn forward_plain(
 		&self,
-		req: Request<Incoming>,
+		fwd: ForwardRequest,
 		addr: SocketAddr,
 	) -> anyhow::Result<Response<ProxyBody>> {
 		let tcp = tokio::time::timeout(self.ctx.cfg.connect_timeout, TcpStream::connect(addr))
 			.await
 			.map_err(|_| anyhow!("upstream connect timeout"))?
 			.context("upstream connect")?;
-		self.forward_over(tcp, req).await
+		self.forward_over(tcp, fwd, false, false).await
 	}
 
 	async fn forward_over<S>(
 		&self,
 		stream: S,
-		req: Request<Incoming>,
+		mut fwd: ForwardRequest,
+		is_h2: bool,
+		tls: bool,
 	) -> anyhow::Result<Response<ProxyBody>>
 	where
 		S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 	{
-		let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
-			.await
-			.context("upstream HTTP handshake")?;
-		tokio::spawn(async move {
-			if let Err(e) = conn.await {
-				debug!("sandswap upstream HTTP connection ended: {e}");
+		let uri = if is_h2 {
+			let authority = fwd
+				.headers
+				.get(HOST)
+				.and_then(|value| value.to_str().ok())
+				.map(str::to_string)
+				.or(fwd.authority_with_port.clone())
+				.ok_or_else(|| anyhow!("missing authority for HTTP/2 upstream request"))?;
+			fwd.headers.remove(HOST);
+			let scheme = if tls { "https" } else { "http" };
+			format!("{scheme}://{authority}{}", fwd.path_and_query)
+				.parse::<Uri>()
+				.context("invalid HTTP/2 upstream URI")?
+		} else {
+			fwd
+				.path_and_query
+				.parse::<Uri>()
+				.context("invalid upstream URI")?
+		};
+		let mut req = Request::new(fwd.body);
+		*req.method_mut() = fwd.method;
+		*req.version_mut() = if is_h2 {
+			Version::HTTP_2
+		} else {
+			Version::HTTP_11
+		};
+		*req.uri_mut() = uri;
+		*req.headers_mut() = fwd.headers;
+
+		let mut response = if is_h2 {
+			let (mut sender, conn) = client_http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+				.await
+				.context("upstream HTTP/2 handshake")?;
+			tokio::spawn(async move {
+				if let Err(e) = conn.await {
+					debug!("sandswap upstream HTTP/2 connection ended: {e}");
+				}
+			});
+			sender
+				.send_request(req)
+				.await
+				.context("upstream HTTP/2 request")?
+		} else {
+			let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
+				.await
+				.context("upstream HTTP handshake")?;
+			if fwd.upgrade_requested {
+				tokio::spawn(async move {
+					if let Err(e) = conn.with_upgrades().await {
+						debug!("sandswap upstream upgrade connection ended: {e}");
+					}
+				});
+			} else {
+				tokio::spawn(async move {
+					if let Err(e) = conn.await {
+						debug!("sandswap upstream HTTP connection ended: {e}");
+					}
+				});
 			}
-		});
-		let response = sender
-			.send_request(req)
-			.await
-			.context("upstream HTTP request")?;
-		Ok(response_to_proxy(response))
+			sender
+				.send_request(req)
+				.await
+				.context("upstream HTTP request")?
+		};
+
+		if fwd.upgrade_requested && response.status() == StatusCode::SWITCHING_PROTOCOLS {
+			let upstream_upgrade = hyper::upgrade::on(&mut response);
+			let client_upgrade = fwd
+				.client_upgrade
+				.ok_or_else(|| anyhow!("missing client upgrade handle"))?;
+			tokio::spawn(async move {
+				match tokio::try_join!(client_upgrade, upstream_upgrade) {
+					Ok((client_io, upstream_io)) => {
+						let mut client_io = TokioIo::new(client_io);
+						let mut upstream_io = TokioIo::new(upstream_io);
+						if let Err(e) = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await {
+							debug!("sandswap HTTP upgrade tunnel ended: {e}");
+						}
+					},
+					Err(e) => debug!("sandswap HTTP upgrade failed: {e}"),
+				}
+			});
+		}
+		Ok(response_to_proxy(response, fwd.client_version))
 	}
 }
 
-fn response_to_proxy(response: Response<Incoming>) -> Response<ProxyBody> {
+fn is_upgrade_request(req: &Request<Incoming>) -> bool {
+	req.headers().contains_key(UPGRADE)
+		|| req
+			.headers()
+			.get_all(CONNECTION)
+			.iter()
+			.filter_map(|value| value.to_str().ok())
+			.any(|value| {
+				value
+					.split(',')
+					.any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+			})
+}
+
+fn response_to_proxy(response: Response<Incoming>, client_version: Version) -> Response<ProxyBody> {
+	let status = response.status();
 	let (parts, body) = response.into_parts();
 	let mut headers = parts.headers;
-	sanitize_hop_by_hop(&mut headers);
+	if status != StatusCode::SWITCHING_PROTOCOLS {
+		sanitize_hop_by_hop(&mut headers, false);
+	}
 	let mut out = Response::new(body.map_err(io::Error::other).boxed());
 	*out.status_mut() = parts.status;
-	*out.version_mut() = Version::HTTP_11;
+	*out.version_mut() = client_version;
 	*out.headers_mut() = headers;
 	out
 }
@@ -361,7 +474,7 @@ fn text_response(status: StatusCode, message: &'static str) -> Response<ProxyBod
 		.expect("static response is valid")
 }
 
-fn sanitize_hop_by_hop(headers: &mut HeaderMap) {
+fn sanitize_hop_by_hop(headers: &mut HeaderMap, preserve_upgrade: bool) {
 	let connection_tokens: Vec<String> = headers
 		.get_all(CONNECTION)
 		.iter()
@@ -371,6 +484,9 @@ fn sanitize_hop_by_hop(headers: &mut HeaderMap) {
 		.filter(|token| !token.is_empty())
 		.collect();
 	for token in connection_tokens {
+		if preserve_upgrade && token.eq_ignore_ascii_case("upgrade") {
+			continue;
+		}
 		if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
 			headers.remove(name);
 		}
@@ -386,6 +502,9 @@ fn sanitize_hop_by_hop(headers: &mut HeaderMap) {
 		HeaderName::from_static("proxy-authenticate"),
 		HeaderName::from_static("proxy-authorization"),
 	] {
+		if preserve_upgrade && (name == CONNECTION || name == UPGRADE) {
+			continue;
+		}
 		headers.remove(name);
 	}
 }
@@ -461,6 +580,8 @@ mod tests {
 			udp_session_idle_timeout: Duration::from_secs(5),
 			metrics_port: None,
 			audit_log: false,
+			dns_servers: Vec::new(),
+			drain_timeout: Duration::from_secs(5),
 			mitm: None,
 			credentials: HashMap::new(),
 		};
@@ -716,6 +837,8 @@ mod tests {
 				leaf_ttl: Duration::from_secs(60),
 				cache_capacity: 8,
 				upstream_ca_cert_file: Some(ca2_cert_path.clone()),
+				client_cert_file: None,
+				client_key_file: None,
 			})
 			.unwrap(),
 		);
@@ -814,6 +937,272 @@ mod tests {
 				.contains("authorization: bearer secret"),
 			"{request}"
 		);
+		let _ = std::fs::remove_file(&ca1_cert_path);
+		let _ = std::fs::remove_file(&ca1_key_path);
+		let _ = std::fs::remove_file(&ca2_cert_path);
+	}
+
+	#[tokio::test]
+	async fn plaintext_http_upgrade_tunnel_is_proxied_when_allowed() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let upstream_addr = upstream.local_addr().unwrap();
+		tokio::spawn(async move {
+			let (mut socket, _) = upstream.accept().await.unwrap();
+			let mut buf = vec![0u8; 8192];
+			let n = socket.read(&mut buf).await.unwrap();
+			let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+			assert!(request.contains("upgrade: test"), "{request}");
+			let _ = socket
+				.write_all(
+					b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n",
+				)
+				.await;
+			let mut data = [0u8; 64];
+			let n = socket.read(&mut data).await.unwrap();
+			let _ = socket.write_all(&data[..n]).await;
+		});
+		let doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"id": "ws",
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [upstream_addr.port()],
+				"destinationCidrs": ["127.0.0.1/32"],
+				"inspection": "http",
+				"http": {
+					"authorities": ["example.com"],
+					"pathPrefixes": ["/ws"],
+					"allowUpgrades": true
+				}
+			}]
+		}))
+		.unwrap();
+		let policy =
+			Arc::new(CompiledPolicy::compile(doc, Duration::from_secs(30)).expect("compile policy"));
+		let ctx = test_context(Vec::new());
+		let identity = SandswapIdentity {
+			deployment: None,
+			agent_id: Some("agent-1b2c3d4e".to_string()),
+			sandfs_id: None,
+			epoch: None,
+		};
+		let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let downstream_addr = downstream.local_addr().unwrap();
+		let serve_ctx = ctx.clone();
+		let serve_identity = identity.clone();
+		let serve_policy = policy.clone();
+		tokio::spawn(async move {
+			let (stream, _) = downstream.accept().await.unwrap();
+			let _ = serve_plain(
+				stream,
+				Vec::new(),
+				serve_ctx,
+				serve_identity,
+				serve_policy,
+				upstream_addr,
+			)
+			.await;
+		});
+		let mut client = tokio::net::TcpStream::connect(downstream_addr)
+			.await
+			.unwrap();
+		client
+			.write_all(
+				b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n",
+			)
+			.await
+			.unwrap();
+		let mut buf = vec![0u8; 1024];
+		let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+			.await
+			.expect("upgrade response timeout")
+			.unwrap();
+		let response = String::from_utf8_lossy(&buf[..n]);
+		assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+		client.write_all(b"ping").await.unwrap();
+		let mut echo = [0u8; 4];
+		tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echo))
+			.await
+			.expect("tunnel echo timeout")
+			.unwrap();
+		assert_eq!(&echo, b"ping");
+	}
+
+	#[tokio::test]
+	async fn mitm_tls_forwards_http2_requests() {
+		use http_body_util::BodyExt as _;
+		use rcgen::{
+			BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+			KeyUsagePurpose,
+		};
+		use rustls::pki_types::pem::PemObject;
+		use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+		let dir = std::env::temp_dir();
+		let nonce = format!(
+			"sandswap-mitm-h2-{}",
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		);
+		let make_ca = || {
+			let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+			params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+			params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+			params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+			let key = KeyPair::generate().unwrap();
+			let cert = params.self_signed(&key).unwrap();
+			(cert.pem(), key)
+		};
+		let (ca1_pem, ca1_key) = make_ca();
+		let (ca2_pem, ca2_key) = make_ca();
+		let ca1_cert_path = dir.join(format!("{nonce}-ca1.pem"));
+		let ca1_key_path = dir.join(format!("{nonce}-ca1.key"));
+		let ca2_cert_path = dir.join(format!("{nonce}-ca2.pem"));
+		std::fs::write(&ca1_cert_path, &ca1_pem).unwrap();
+		std::fs::write(&ca1_key_path, ca1_key.serialize_pem()).unwrap();
+		std::fs::write(&ca2_cert_path, &ca2_pem).unwrap();
+		let issuer2 = rcgen::Issuer::from_ca_cert_pem(&ca2_pem, ca2_key).unwrap();
+		let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+		server_params
+			.distinguished_name
+			.push(DnType::CommonName, "localhost");
+		server_params
+			.key_usages
+			.push(KeyUsagePurpose::DigitalSignature);
+		server_params
+			.extended_key_usages
+			.push(ExtendedKeyUsagePurpose::ServerAuth);
+		let server_key = KeyPair::generate().unwrap();
+		let server_cert = server_params.signed_by(&server_key, &issuer2).unwrap();
+		let mut server_tls = rustls::ServerConfig::builder()
+			.with_no_client_auth()
+			.with_single_cert(
+				vec![server_cert.der().clone()],
+				PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+			)
+			.unwrap();
+		server_tls.alpn_protocols = vec![b"h2".to_vec()];
+
+		let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let upstream_addr = upstream_listener.local_addr().unwrap();
+		let upstream_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+		let seen = Arc::new(std::sync::Mutex::new(String::new()));
+		let seen_server = seen.clone();
+		tokio::spawn(async move {
+			let (tcp, _) = upstream_listener.accept().await.unwrap();
+			let tls = upstream_acceptor.accept(tcp).await.unwrap();
+			assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+			let service = service_fn(move |req: Request<Incoming>| {
+				let seen = seen_server.clone();
+				async move {
+					*seen.lock().unwrap() = format!("{} {}", req.method(), req.uri());
+					Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"h2ok"))))
+				}
+			});
+			let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+				.serve_connection(TokioIo::new(tls), service)
+				.await;
+		});
+
+		let mitm = Arc::new(
+			crate::mitm::Mitm::new(&crate::config::MitmConfig {
+				ca_cert_file: ca1_cert_path.clone(),
+				ca_key_file: ca1_key_path.clone(),
+				leaf_ttl: Duration::from_secs(60),
+				cache_capacity: 8,
+				upstream_ca_cert_file: Some(ca2_cert_path.clone()),
+				client_cert_file: None,
+				client_key_file: None,
+			})
+			.unwrap(),
+		);
+		let ctx = test_context(Vec::new());
+		let doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"id": "mitm-h2",
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [upstream_addr.port()],
+				"sni": ["localhost"],
+				"inspection": "tlsIntercept",
+				"http": {"pathPrefixes": ["/v1/"], "authorities": ["localhost"]}
+			}]
+		}))
+		.unwrap();
+		let policy =
+			Arc::new(CompiledPolicy::compile(doc, Duration::from_secs(30)).expect("compile policy"));
+		let identity = SandswapIdentity {
+			deployment: None,
+			agent_id: Some("agent-1b2c3d4e".to_string()),
+			sandfs_id: None,
+			epoch: None,
+		};
+		let dst = SocketAddr::from(([127, 0, 0, 1], upstream_addr.port()));
+		let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let downstream_addr = downstream.local_addr().unwrap();
+		let serve_ctx = ctx.clone();
+		let serve_identity = identity.clone();
+		let serve_policy = policy.clone();
+		let serve_mitm = mitm.clone();
+		tokio::spawn(async move {
+			let (stream, _) = downstream.accept().await.unwrap();
+			let _ = serve_tls(
+				stream,
+				Vec::new(),
+				serve_ctx,
+				serve_identity,
+				serve_policy,
+				dst,
+				"localhost".to_string(),
+				serve_mitm,
+			)
+			.await;
+		});
+
+		let mut roots = rustls::RootCertStore::empty();
+		for cert in CertificateDer::pem_slice_iter(ca1_pem.as_bytes()) {
+			roots.add(cert.unwrap()).unwrap();
+		}
+		let mut client_tls = rustls::ClientConfig::builder()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		client_tls.alpn_protocols = vec![b"h2".to_vec()];
+		let tcp = tokio::net::TcpStream::connect(downstream_addr)
+			.await
+			.unwrap();
+		let tls = tokio_rustls::TlsConnector::from(Arc::new(client_tls))
+			.connect(
+				rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap(),
+				tcp,
+			)
+			.await
+			.expect("MITM client h2 handshake");
+		assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+		let (mut sender, conn) = client_http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+			.await
+			.unwrap();
+		tokio::spawn(async move {
+			let _ = conn.await;
+		});
+		let request = Request::builder()
+			.method("GET")
+			.uri("/v1/h2")
+			.header(HOST, "localhost")
+			.body(Full::new(Bytes::new()))
+			.unwrap();
+		let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+			.await
+			.expect("h2 response timeout")
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+		let body = response.into_body().collect().await.unwrap().to_bytes();
+		assert_eq!(&body[..], b"h2ok");
+		assert!(seen.lock().unwrap().starts_with("GET "));
+		assert!(seen.lock().unwrap().ends_with("/v1/h2"));
 		let _ = std::fs::remove_file(&ca1_cert_path);
 		let _ = std::fs::remove_file(&ca1_key_path);
 		let _ = std::fs::remove_file(&ca2_cert_path);

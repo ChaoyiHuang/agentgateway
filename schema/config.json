@@ -1333,6 +1333,24 @@
           ],
           "default": null
         },
+        "drainTimeoutMs": {
+          "description": "Grace period to let active TCP connections finish on drain, in ms. Default 5000.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "dnsServers": {
+          "description": "When non-empty, port 53 (TCP/UDP) is only allowed to these DNS server IPs.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
         "mitm": {
           "description": "HTTPS interception (MITM) certificate authority settings.",
           "anyOf": [
@@ -1448,6 +1466,22 @@
         },
         "upstreamCaCertFile": {
           "description": "Optional PEM file with additional upstream TLS root certificates\n(private CAs) trusted when connecting to intercepted origins.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "clientCertFile": {
+          "description": "Optional PEM client certificate presented to intercepted upstream origins.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "clientKeyFile": {
+          "description": "Optional PEM client private key matching `clientCertFile`.",
           "type": [
             "string",
             "null"

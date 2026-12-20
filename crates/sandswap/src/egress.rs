@@ -33,6 +33,10 @@ impl EgressContext {
 		crate::config::is_blocked(&self.cfg.blocked_cidrs, ip)
 	}
 
+	pub(crate) fn dns_allowed(&self, dst: std::net::SocketAddr) -> bool {
+		dst.port() != 53 || self.cfg.dns_servers.is_empty() || self.cfg.dns_servers.contains(&dst.ip())
+	}
+
 	pub(crate) fn identify(&self, peer: std::net::IpAddr) -> Option<SandswapIdentity> {
 		self.identities.identify(peer)
 	}

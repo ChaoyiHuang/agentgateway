@@ -122,6 +122,8 @@
 |`config.sandswap.egress.udpSessionIdleTimeoutMs`|integer|UDP session idle timeout in ms. Default 60000.|
 |`config.sandswap.egress.metricsPort`|integer|Optional Prometheus metrics HTTP port serving `/metrics` on `[::]:port`. 0/absent disables.|
 |`config.sandswap.egress.auditLog`|boolean|Emit structured audit log events at info level for egress decisions. Default false.|
+|`config.sandswap.egress.drainTimeoutMs`|integer|Grace period to let active TCP connections finish on drain, in ms. Default 5000.|
+|`config.sandswap.egress.dnsServers`|[]string|When non-empty, port 53 (TCP/UDP) is only allowed to these DNS server IPs.|
 |`config.sandswap.egress.mitm`|object|HTTPS interception (MITM) certificate authority settings.|
 |`config.sandswap.egress.mitm.enabled`|boolean|Enable HTTPS interception. Defaults to true when this section is present.|
 |`config.sandswap.egress.mitm.caCertFile`|string|PEM file containing the MITM CA certificate (public certificate only).|
@@ -129,6 +131,8 @@
 |`config.sandswap.egress.mitm.leafTtlSeconds`|integer|Leaf certificate TTL in seconds. Default 3600.|
 |`config.sandswap.egress.mitm.cacheCapacity`|integer|Maximum number of cached leaf certificates. Default 1024.|
 |`config.sandswap.egress.mitm.upstreamCaCertFile`|string|Optional PEM file with additional upstream TLS root certificates<br>(private CAs) trusted when connecting to intercepted origins.|
+|`config.sandswap.egress.mitm.clientCertFile`|string|Optional PEM client certificate presented to intercepted upstream origins.|
+|`config.sandswap.egress.mitm.clientKeyFile`|string|Optional PEM client private key matching `clientCertFile`.|
 |`config.sandswap.egress.credentials`|object|Credentials that policy rules may inject into intercepted HTTP requests, keyed by name.|
 |`config.sandswap.egress.credentials.*.header`|string|Request header name to set/replace, e.g. `Authorization`.|
 |`config.sandswap.egress.credentials.*.prefix`|string|Optional prefix, e.g. `"Bearer "`.|

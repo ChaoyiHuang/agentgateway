@@ -120,6 +120,10 @@ pub struct HttpMatch {
 	/// Empty means the request authority must equal the TLS SNI host.
 	#[serde(default)]
 	pub authorities: Vec<String>,
+	/// Allow HTTP Upgrade (WebSocket) requests through the inspected proxy.
+	/// Default false; upgraded tunnels are pinned to this rule's decision.
+	#[serde(default)]
+	pub allow_upgrades: bool,
 }
 
 /// Intercepted HTTP request attributes for policy evaluation.
@@ -201,6 +205,7 @@ pub enum DialTarget {
 pub struct RuleEffects {
 	pub set_headers: Vec<(HeaderName, HeaderValue)>,
 	pub credentials: Vec<String>,
+	pub allow_upgrades: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +499,7 @@ impl CompiledPolicy {
 			{
 				bail!("policy rule {id:?}: http inspection requires protocols: [tcp]");
 			}
+			let allow_upgrades = rule.http.as_ref().is_some_and(|http| http.allow_upgrades);
 			let compiled_http = match rule.http {
 				Some(http) => {
 					let mut methods = Vec::with_capacity(http.methods.len());
@@ -565,6 +571,7 @@ impl CompiledPolicy {
 				effects: RuleEffects {
 					set_headers,
 					credentials,
+					allow_upgrades,
 				},
 			});
 		}

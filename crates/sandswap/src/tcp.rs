@@ -54,6 +54,17 @@ pub(crate) async fn run(
 			},
 		}
 	}
+	let deadline = tokio::time::Instant::now() + ctx.cfg.drain_timeout;
+	while !tasks.is_empty() {
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if remaining.is_zero() {
+			break;
+		}
+		tokio::select! {
+			_ = tasks.join_next() => {},
+			_ = tokio::time::sleep(remaining) => break,
+		}
+	}
 	tasks.abort_all();
 	Ok(())
 }
@@ -87,7 +98,7 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 		debug!(%peer, %dst, "sandswap egress denied: original destination unavailable (is TPROXY configured?)");
 		return;
 	}
-	if ctx.is_blocked(dst.ip()) {
+	if ctx.is_blocked(dst.ip()) || !ctx.dns_allowed(dst) {
 		Metrics::inc(&ctx.metrics.tcp_denied_total);
 		crate::sandswap_audit!(
 			ctx,

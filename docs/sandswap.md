@@ -45,6 +45,8 @@ config:
       udpSessionIdleTimeoutMs: 60000
       metricsPort: 15090        # optional Prometheus /metrics listener on [::]:port
       auditLog: true            # emit structured audit events at info level
+      drainTimeoutMs: 5000      # grace period for active TCP connections on drain
+      dnsServers: ["10.0.0.53"] # optional: only allow port 53 to these resolver IPs
       credentials:
         openai:
           header: Authorization
@@ -56,6 +58,8 @@ config:
         leafTtlSeconds: 3600
         cacheCapacity: 1024
         upstreamCaCertFile: /etc/sandswap/upstream-ca.pem  # optional private roots
+        clientCertFile: /etc/sandswap/upstream-client.pem    # optional upstream mTLS
+        clientKeyFile: /etc/sandswap/upstream-client.key
 ```
 
 `metricsPort` exposes Prometheus counters at `GET /metrics` (TCP/UDP
@@ -67,9 +71,13 @@ for allow/deny decisions at info level (debug when disabled).
 private key stays on the gateway; the CA public certificate must be trusted by
 the sandbox rootfs template. Leaf certificates are generated per SNI and
 cached. `credentials` defines named secret headers; prefer `env` over inline
-`value`. Intercepted HTTP requests only negotiate `http/1.1` with the client
-and verifies upstream certificates against the gateway's native trust roots
-(plus optional extra roots from `mitm.upstreamCaCertFile`).
+`value`. Intercepted traffic negotiates HTTP/2 or HTTP/1.1 via ALPN with the
+client and upstream, verifies upstream certificates against the gateway's
+native trust roots plus optional extra roots from `mitm.upstreamCaCertFile`,
+and optionally presents a client certificate from `mitm.clientCertFile` /
+`mitm.clientKeyFile`. `drainTimeoutMs` lets active TCP connections finish
+during shutdown; `dnsServers` restricts port 53 traffic to the listed resolver
+IPs.
 
 `iidTemplate` uses the same grammar and constraints as sandlot's
 `-iid-template` flag:
@@ -121,6 +129,8 @@ cargo run -p sandswap-policyd -- \
   --config docs/sandswap-policy.example.yaml \
   --listen 127.0.0.1:18080 \
   --token change-me   # optional; also read from SANDSWAP_POLICY_TOKEN
+  # optional TLS/mTLS:
+  # --tls-cert server.pem --tls-key server.key [--client-ca clients-ca.pem]
 ```
 
 Endpoints:
@@ -207,8 +217,11 @@ Rule semantics:
   connection establishment; they deny matching HTTP requests after decryption.
 - SNI rules never match UDP. QUIC/UDP 443 is denied unless an explicit UDP
   rule allows it; DNS over UDP/TCP 53 requires an explicit rule.
-- HTTP inspection only supports HTTP/1.1 request forwarding; upgrade requests
-  (WebSocket/CONNECT) are rejected with 403.
+- Inspected traffic supports HTTP/1.1 and HTTP/2 (client and upstream negotiate
+  ALPN; plaintext HTTP/2 requires prior knowledge and upstream uses HTTP/1.1).
+  Upgrade requests (WebSocket) are tunneled only when the matched rule sets
+  `http.allowUpgrades: true`; they use HTTP/1.1 upstream. HTTP/2 extended
+  CONNECT upgrades are rejected.
 - Built-in blocked CIDRs (loopback, link-local, cloud metadata IPv4/IPv6,
   multicast, unspecified) are always denied before policy evaluation.
   `extraBlockedCidrs` adds deployment-specific blocks (cluster/storage ranges).
@@ -249,12 +262,14 @@ Requirements:
   with the expected source address.
 
 Current scope: L4 policy for TCP/UDP, TLS SNI passthrough, HTTPS interception
-with dynamic CA and HTTP/1.1 per-request rules/header/credential effects,
-plaintext HTTP inspection, UDP/QUIC/DNS, dynamic policy service, default-deny
-and hard blocks. HTTP/2-only clients, WebSocket upgrades, response-body
-inspection and upstream TLS customization (private roots/client certs) are
-not yet supported (upstream client certificates and response-body
-inspection are not implemented).
+with dynamic CA and HTTP/1.1 + HTTP/2 per-request rules/header/credential
+effects, WebSocket upgrade tunneling (opt-in per rule via `http.allowUpgrades`),
+plaintext HTTP inspection, UDP/QUIC/DNS (with optional DNS resolver allowlist),
+dynamic policy service (HTTP or TLS/mTLS + bearer token), graceful drain grace
+period, Prometheus metrics, structured audit logging, default-deny and hard
+blocks. Response-body inspection/DLP and QUIC SNI classification are not
+implemented; QUIC remains governed by L4 UDP rules (deny by default to force
+TCP fallback), and HTTP/2 extended CONNECT upgrades are not supported.
 
 ## Notes
 

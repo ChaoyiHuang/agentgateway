@@ -1,6 +1,7 @@
 //! Sandswap configuration: identity deployments and the egress runtime settings.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -77,6 +78,12 @@ pub struct RawSandswapEgress {
 	/// Emit structured audit log events at info level for egress decisions. Default false.
 	#[serde(default)]
 	pub audit_log: Option<bool>,
+	/// Grace period to let active TCP connections finish on drain, in ms. Default 5000.
+	#[serde(default)]
+	pub drain_timeout_ms: Option<u64>,
+	/// When non-empty, port 53 (TCP/UDP) is only allowed to these DNS server IPs.
+	#[serde(default)]
+	pub dns_servers: Vec<String>,
 	/// HTTPS interception (MITM) certificate authority settings.
 	#[serde(default)]
 	pub mitm: Option<RawSandswapMitm>,
@@ -107,6 +114,12 @@ pub struct RawSandswapMitm {
 	/// (private CAs) trusted when connecting to intercepted origins.
 	#[serde(default)]
 	pub upstream_ca_cert_file: Option<String>,
+	/// Optional PEM client certificate presented to intercepted upstream origins.
+	#[serde(default)]
+	pub client_cert_file: Option<String>,
+	/// Optional PEM client private key matching `clientCertFile`.
+	#[serde(default)]
+	pub client_key_file: Option<String>,
 }
 
 /// Raw credential definition for policy-driven header injection.
@@ -174,6 +187,9 @@ pub struct EgressConfig {
 	pub udp_session_idle_timeout: Duration,
 	pub metrics_port: Option<u16>,
 	pub audit_log: bool,
+	pub dns_servers: Vec<IpAddr>,
+	#[serde(skip)]
+	pub drain_timeout: Duration,
 	#[serde(skip)]
 	pub mitm: Option<MitmConfig>,
 	#[serde(skip)]
@@ -190,6 +206,8 @@ pub struct MitmConfig {
 	pub leaf_ttl: Duration,
 	pub cache_capacity: usize,
 	pub upstream_ca_cert_file: Option<PathBuf>,
+	pub client_cert_file: Option<PathBuf>,
+	pub client_key_file: Option<PathBuf>,
 }
 
 /// Parsed credential header injection setting.
@@ -285,6 +303,21 @@ impl EgressConfig {
 				if ca_cert_file.is_empty() || ca_key_file.is_empty() {
 					bail!("config.sandswap.egress.mitm: caCertFile and caKeyFile must not be empty");
 				}
+				let has_client_cert = mitm
+					.client_cert_file
+					.as_deref()
+					.map(str::trim)
+					.is_some_and(|v| !v.is_empty());
+				let has_client_key = mitm
+					.client_key_file
+					.as_deref()
+					.map(str::trim)
+					.is_some_and(|v| !v.is_empty());
+				if has_client_cert != has_client_key {
+					bail!(
+						"config.sandswap.egress.mitm: clientCertFile and clientKeyFile must be set together"
+					);
+				}
 				Some(MitmConfig {
 					ca_cert_file: PathBuf::from(ca_cert_file),
 					ca_key_file: PathBuf::from(ca_key_file),
@@ -299,10 +332,31 @@ impl EgressConfig {
 						.map(|path| path.trim().to_string())
 						.filter(|path| !path.is_empty())
 						.map(PathBuf::from),
+					client_cert_file: mitm
+						.client_cert_file
+						.map(|path| path.trim().to_string())
+						.filter(|path| !path.is_empty())
+						.map(PathBuf::from),
+					client_key_file: mitm
+						.client_key_file
+						.map(|path| path.trim().to_string())
+						.filter(|path| !path.is_empty())
+						.map(PathBuf::from),
 				})
 			},
 			None => None,
 		};
+		let mut dns_servers = Vec::new();
+		for (idx, server) in raw.dns_servers.iter().enumerate() {
+			let server = server.trim();
+			let parsed = server.parse::<IpAddr>().with_context(|| {
+				format!("config.sandswap.egress.dnsServers[{idx}]: invalid IP address {server:?}")
+			})?;
+			if !dns_servers.contains(&parsed) {
+				dns_servers.push(parsed);
+			}
+		}
+		let drain_timeout = Duration::from_millis(raw.drain_timeout_ms.unwrap_or(5000));
 		let mut credentials = HashMap::new();
 		for (name, raw_credential) in raw.credentials {
 			let name = name.trim().to_string();
@@ -373,6 +427,8 @@ impl EgressConfig {
 			)?,
 			metrics_port: raw.metrics_port.filter(|port| *port != 0),
 			audit_log: raw.audit_log.unwrap_or(false),
+			dns_servers,
+			drain_timeout,
 			mitm,
 			credentials,
 		})

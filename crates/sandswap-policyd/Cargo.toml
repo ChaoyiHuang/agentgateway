@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+axum-server = { version = "0.8", features = ["tls-rustls"] }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+rustls-pki-types.workspace = true
 sandswap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
