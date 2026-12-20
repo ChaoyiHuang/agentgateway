@@ -71,6 +71,12 @@ pub struct RawSandswapEgress {
 	/// UDP session idle timeout in ms. Default 60000.
 	#[serde(default)]
 	pub udp_session_idle_timeout_ms: Option<u64>,
+	/// Optional Prometheus metrics HTTP port serving `/metrics` on `[::]:port`. 0/absent disables.
+	#[serde(default)]
+	pub metrics_port: Option<u16>,
+	/// Emit structured audit log events at info level for egress decisions. Default false.
+	#[serde(default)]
+	pub audit_log: Option<bool>,
 	/// HTTPS interception (MITM) certificate authority settings.
 	#[serde(default)]
 	pub mitm: Option<RawSandswapMitm>,
@@ -166,6 +172,8 @@ pub struct EgressConfig {
 	pub max_connections: usize,
 	#[serde(skip)]
 	pub udp_session_idle_timeout: Duration,
+	pub metrics_port: Option<u16>,
+	pub audit_log: bool,
 	#[serde(skip)]
 	pub mitm: Option<MitmConfig>,
 	#[serde(skip)]
@@ -363,6 +371,8 @@ impl EgressConfig {
 				raw.udp_session_idle_timeout_ms,
 				60000,
 			)?,
+			metrics_port: raw.metrics_port.filter(|port| *port != 0),
+			audit_log: raw.audit_log.unwrap_or(false),
 			mitm,
 			credentials,
 		})

@@ -43,6 +43,8 @@ config:
       connectTimeoutMs: 10000
       maxConnections: 10000
       udpSessionIdleTimeoutMs: 60000
+      metricsPort: 15090        # optional Prometheus /metrics listener on [::]:port
+      auditLog: true            # emit structured audit events at info level
       credentials:
         openai:
           header: Authorization
@@ -55,6 +57,11 @@ config:
         cacheCapacity: 1024
         upstreamCaCertFile: /etc/sandswap/upstream-ca.pem  # optional private roots
 ```
+
+`metricsPort` exposes Prometheus counters at `GET /metrics` (TCP/UDP
+connections, policy lookups/failures, MITM handshakes, HTTP requests/denials,
+credential failures). `auditLog` emits a structured `sandswap::audit` event
+for allow/deny decisions at info level (debug when disabled).
 
 `mitm` enables HTTPS interception (`inspection: tlsIntercept` rules). The CA
 private key stays on the gateway; the CA public certificate must be trusted by

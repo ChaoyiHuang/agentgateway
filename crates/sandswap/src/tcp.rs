@@ -13,6 +13,7 @@ use tracing::{debug, warn};
 
 use crate::egress::{EgressContext, dial_hostname};
 use crate::net::PrefixStream;
+use crate::observability::Metrics;
 use crate::policy::{Decision, DialTarget, FlowInfo, Protocol};
 use crate::sni::{SniResult, parse_sni};
 
@@ -38,7 +39,9 @@ pub(crate) async fn run(
 						continue;
 					},
 				};
+				Metrics::inc(&ctx.metrics.tcp_connections_total);
 				let Ok(permit) = limit.clone().try_acquire_owned() else {
+					Metrics::inc(&ctx.metrics.tcp_denied_total);
 					debug!(%peer, "sandswap TCP connection limit reached; rejecting");
 					continue;
 				};
@@ -67,21 +70,36 @@ fn reap_finished(tasks: &mut JoinSet<()>) {
 
 async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressContext) {
 	let Some(identity) = ctx.identify(peer.ip()) else {
+		Metrics::inc(&ctx.metrics.tcp_denied_total);
 		debug!(%peer, "sandswap egress denied: unidentified source address");
 		return;
 	};
 	let dst = match stream.local_addr() {
 		Ok(dst) => dst,
 		Err(e) => {
+			Metrics::inc(&ctx.metrics.tcp_denied_total);
 			debug!(%peer, "sandswap egress failed to read original destination: {e}");
 			return;
 		},
 	};
 	if dst.port() == 0 || dst.ip().is_unspecified() {
+		Metrics::inc(&ctx.metrics.tcp_denied_total);
 		debug!(%peer, %dst, "sandswap egress denied: original destination unavailable (is TPROXY configured?)");
 		return;
 	}
 	if ctx.is_blocked(dst.ip()) {
+		Metrics::inc(&ctx.metrics.tcp_denied_total);
+		crate::sandswap_audit!(
+			ctx,
+			protocol = "tcp",
+			identity_agent = ?identity.agent_id,
+			identity_sandfs = ?identity.sandfs_id,
+			peer = %peer,
+			dst = %dst,
+			decision = "deny",
+			reason = "blocked destination",
+			"sandswap egress decision"
+		);
 		debug!(%peer, %dst, "sandswap egress denied: blocked destination");
 		return;
 	}
@@ -96,13 +114,55 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 	let policy = match ctx.policy_for(&identity).await {
 		Ok(policy) => policy,
 		Err(reason) => {
+			Metrics::inc(&ctx.metrics.tcp_denied_total);
+			crate::sandswap_audit!(
+				ctx,
+				protocol = "tcp",
+				identity_agent = ?identity.agent_id,
+				identity_sandfs = ?identity.sandfs_id,
+				peer = %peer,
+				dst = %dst,
+				sni = ?sni,
+				decision = "deny",
+				reason = %reason,
+				"sandswap egress decision"
+			);
 			debug!(%peer, %dst, "sandswap egress denied: {reason}");
 			return;
 		},
 	};
 	let (rule, target) = match policy.evaluate_connection(&flow) {
-		Decision::Allow { rule, target } => (rule, target),
+		Decision::Allow { rule, target } => {
+			Metrics::inc(&ctx.metrics.tcp_allowed_total);
+			crate::sandswap_audit!(
+				ctx,
+				protocol = "tcp",
+				identity_agent = ?identity.agent_id,
+				identity_sandfs = ?identity.sandfs_id,
+				peer = %peer,
+				dst = %dst,
+				sni = ?sni,
+				rule = %rule,
+				decision = "allow",
+				"sandswap egress decision"
+			);
+			(rule, target)
+		},
 		Decision::Deny { rule, reason } => {
+			Metrics::inc(&ctx.metrics.tcp_denied_total);
+			crate::sandswap_audit!(
+				ctx,
+				protocol = "tcp",
+				identity_agent = ?identity.agent_id,
+				identity_sandfs = ?identity.sandfs_id,
+				peer = %peer,
+				dst = %dst,
+				sni = ?sni,
+				rule = ?rule,
+				decision = "deny",
+				reason = %reason,
+				"sandswap egress decision"
+			);
 			debug!(%peer, %dst, sni = ?sni, "sandswap egress denied: {reason} (rule {rule:?})");
 			return;
 		},
@@ -110,6 +170,7 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 	match target {
 		DialTarget::TlsIntercept { host, .. } => {
 			let Some(mitm) = ctx.mitm.clone() else {
+				Metrics::inc(&ctx.metrics.tcp_denied_total);
 				debug!(%peer, %dst, sni = ?sni, "sandswap egress denied: TLS interception requested but MITM is not configured");
 				return;
 			};
@@ -143,6 +204,7 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 					}
 				},
 				Err(e) => {
+					Metrics::inc(&ctx.metrics.tcp_upstream_errors_total);
 					debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap egress upstream connect failed: {e}");
 				},
 			}
@@ -159,6 +221,7 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 					}
 				},
 				Err(e) => {
+					Metrics::inc(&ctx.metrics.tcp_upstream_errors_total);
 					debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap egress upstream connect failed: {e}");
 				},
 			}

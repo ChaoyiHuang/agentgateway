@@ -26,6 +26,7 @@ use crate::egress::{EgressContext, dial_hostname};
 use crate::identity::SandswapIdentity;
 use crate::mitm::Mitm;
 use crate::net::PrefixStream;
+use crate::observability::Metrics;
 use crate::policy::{CompiledPolicy, Decision, DialTarget, FlowInfo, HttpFlow, Protocol};
 
 type ProxyBody = BoxBody<Bytes, io::Error>;
@@ -39,6 +40,7 @@ enum Upstream {
 #[derive(Clone)]
 struct HttpProxy {
 	ctx: EgressContext,
+	identity: SandswapIdentity,
 	policy: Arc<CompiledPolicy>,
 	dst: SocketAddr,
 	sni: Option<String>,
@@ -53,7 +55,7 @@ pub(crate) async fn serve_tls(
 	downstream: TcpStream,
 	prefix: Vec<u8>,
 	ctx: EgressContext,
-	_identity: SandswapIdentity,
+	identity: SandswapIdentity,
 	policy: Arc<CompiledPolicy>,
 	dst: SocketAddr,
 	sni: String,
@@ -62,12 +64,19 @@ pub(crate) async fn serve_tls(
 	let server_config = mitm.server_config(&sni)?;
 	let acceptor = TlsAcceptor::from(server_config);
 	let stream = PrefixStream::new(downstream, prefix);
-	let tls = acceptor
-		.accept(stream)
-		.await
-		.context("MITM TLS handshake")?;
+	let tls = match acceptor.accept(stream).await {
+		Ok(tls) => {
+			Metrics::inc(&ctx.metrics.mitm_handshakes_total);
+			tls
+		},
+		Err(e) => {
+			Metrics::inc(&ctx.metrics.mitm_handshake_failures_total);
+			return Err(e).context("MITM TLS handshake");
+		},
+	};
 	let state = HttpProxy {
 		ctx,
+		identity,
 		policy,
 		dst,
 		sni: Some(sni.clone()),
@@ -86,13 +95,14 @@ pub(crate) async fn serve_plain(
 	downstream: TcpStream,
 	prefix: Vec<u8>,
 	ctx: EgressContext,
-	_identity: SandswapIdentity,
+	identity: SandswapIdentity,
 	policy: Arc<CompiledPolicy>,
 	dst: SocketAddr,
 ) -> anyhow::Result<()> {
 	let stream = PrefixStream::new(downstream, prefix);
 	let state = HttpProxy {
 		ctx,
+		identity,
 		policy,
 		dst,
 		sni: None,
@@ -118,7 +128,13 @@ where
 }
 
 impl HttpProxy {
+	fn deny(&self, status: StatusCode, message: &'static str) -> Response<ProxyBody> {
+		Metrics::inc(&self.ctx.metrics.http_denied_total);
+		text_response(status, message)
+	}
+
 	async fn handle(&self, req: Request<Incoming>) -> Response<ProxyBody> {
+		Metrics::inc(&self.ctx.metrics.http_requests_total);
 		let (parts, body) = req.into_parts();
 		// Upgrade/WebSocket tunnels are not supported through HTTP inspection.
 		if parts.headers.contains_key(UPGRADE)
@@ -153,8 +169,35 @@ impl HttpProxy {
 		};
 		let decision = self.policy.evaluate(&flow);
 		let Decision::Allow { rule, target } = decision else {
-			return text_response(StatusCode::FORBIDDEN, "sandswap egress denied");
+			crate::sandswap_audit!(
+				self.ctx,
+				protocol = "http",
+				identity_agent = ?self.identity.agent_id,
+				identity_sandfs = ?self.identity.sandfs_id,
+				peer_dst = %self.dst,
+				sni = ?self.sni,
+				method = %parts.method,
+				path = %parts.uri.path(),
+				authority = %authority,
+				decision = "deny",
+				"sandswap egress decision"
+			);
+			return self.deny(StatusCode::FORBIDDEN, "sandswap egress denied");
 		};
+		crate::sandswap_audit!(
+			self.ctx,
+			protocol = "http",
+			identity_agent = ?self.identity.agent_id,
+			identity_sandfs = ?self.identity.sandfs_id,
+			peer_dst = %self.dst,
+			sni = ?self.sni,
+			method = %parts.method,
+			path = %parts.uri.path(),
+			authority = %authority,
+			rule = %rule,
+			decision = "allow",
+			"sandswap egress decision"
+		);
 		let target_matches = match (&self.upstream, &target) {
 			(
 				Upstream::Tls { host, port },
@@ -167,13 +210,13 @@ impl HttpProxy {
 			_ => false,
 		};
 		if !target_matches {
-			return text_response(
+			return self.deny(
 				StatusCode::FORBIDDEN,
 				"sandswap egress denied: rule mode mismatch",
 			);
 		}
 		let Some(effects) = self.policy.rule_effects(&rule) else {
-			return text_response(
+			return self.deny(
 				StatusCode::FORBIDDEN,
 				"sandswap egress denied: unknown rule",
 			);
@@ -190,7 +233,8 @@ impl HttpProxy {
 					?credential,
 					"sandswap egress denied: credential is not configured"
 				);
-				return text_response(
+				Metrics::inc(&self.ctx.metrics.credential_missing_total);
+				return self.deny(
 					StatusCode::FORBIDDEN,
 					"sandswap egress: credential unavailable",
 				);
@@ -415,6 +459,8 @@ mod tests {
 			connect_timeout: Duration::from_secs(2),
 			max_connections: 10,
 			udp_session_idle_timeout: Duration::from_secs(5),
+			metrics_port: None,
+			audit_log: false,
 			mitm: None,
 			credentials: HashMap::new(),
 		};
@@ -435,6 +481,7 @@ mod tests {
 			policy,
 			mitm: None,
 			credentials: Arc::new(creds),
+			metrics: Arc::new(Metrics::default()),
 		}
 	}
 

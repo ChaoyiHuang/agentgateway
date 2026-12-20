@@ -12,6 +12,7 @@ use tracing::debug;
 
 use crate::egress::EgressContext;
 use crate::net;
+use crate::observability::Metrics;
 use crate::policy::{DialTarget, FlowInfo, Protocol};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,15 +52,30 @@ pub(crate) async fn run(
 					},
 					Err(_) => continue,
 				};
+				Metrics::inc(&ctx.metrics.udp_datagrams_total);
 				let Some(dst) = dg.dst else {
+					Metrics::inc(&ctx.metrics.udp_denied_total);
 					debug!(src = %dg.src, "sandswap UDP dropped datagram without original destination");
 					continue;
 				};
 				let Some(identity) = ctx.identify(dg.src.ip()) else {
+					Metrics::inc(&ctx.metrics.udp_denied_total);
 					debug!(src = %dg.src, "sandswap UDP denied: unidentified source address");
 					continue;
 				};
 				if ctx.is_blocked(dst.ip()) {
+					Metrics::inc(&ctx.metrics.udp_denied_total);
+					crate::sandswap_audit!(
+						ctx,
+						protocol = "udp",
+						identity_agent = ?identity.agent_id,
+						identity_sandfs = ?identity.sandfs_id,
+						src = %dg.src,
+						dst = %dst,
+						decision = "deny",
+						reason = "blocked destination",
+						"sandswap egress decision"
+					);
 					debug!(src = %dg.src, %dst, "sandswap UDP denied: blocked destination");
 					continue;
 				}
@@ -81,6 +97,18 @@ pub(crate) async fn run(
 				let (target, rule) = match ctx.authorize(&identity, flow).await {
 					Ok(decision) => decision,
 					Err(reason) => {
+						Metrics::inc(&ctx.metrics.udp_denied_total);
+						crate::sandswap_audit!(
+							ctx,
+							protocol = "udp",
+							identity_agent = ?identity.agent_id,
+							identity_sandfs = ?identity.sandfs_id,
+							src = %dg.src,
+							dst = %dst,
+							decision = "deny",
+							reason = %reason,
+							"sandswap egress decision"
+						);
 						debug!(src = %dg.src, %dst, "sandswap UDP denied: {reason}");
 						continue;
 					},
@@ -88,11 +116,13 @@ pub(crate) async fn run(
 				let target = match target {
 					DialTarget::Original(target) => target,
 					_ => {
+						Metrics::inc(&ctx.metrics.udp_denied_total);
 						debug!(src = %dg.src, %dst, "sandswap UDP denied: inspection dial target is not valid for UDP");
 						continue;
 					},
 				};
 				if ctx.is_blocked(target.ip()) {
+					Metrics::inc(&ctx.metrics.udp_denied_total);
 					debug!(src = %dg.src, %target, "sandswap UDP denied: blocked dial destination");
 					continue;
 				}
@@ -100,11 +130,13 @@ pub(crate) async fn run(
 				let outbound = match tokio::net::UdpSocket::bind(bind_addr).await {
 					Ok(s) => s,
 					Err(e) => {
+						Metrics::inc(&ctx.metrics.udp_denied_total);
 						debug!(src = %dg.src, %target, "sandswap UDP outbound bind failed: {e}");
 						continue;
 					},
 				};
 				if let Err(e) = outbound.connect(target).await {
+					Metrics::inc(&ctx.metrics.udp_denied_total);
 					debug!(src = %dg.src, %target, "sandswap UDP outbound connect failed: {e}");
 					continue;
 				}
@@ -113,6 +145,7 @@ pub(crate) async fn run(
 				{
 					Ok(s) => s,
 					Err(e) => {
+						Metrics::inc(&ctx.metrics.udp_denied_total);
 						debug!(src = %dg.src, %dst, "sandswap UDP reply socket failed: {e}");
 						continue;
 					},
@@ -126,6 +159,19 @@ pub(crate) async fn run(
 				if tx.try_send(buf[..dg.len].to_vec()).is_err() {
 					debug!(src = %dg.src, %dst, "sandswap UDP session queue full; dropping datagram");
 				}
+				Metrics::inc(&ctx.metrics.udp_sessions_total);
+				crate::sandswap_audit!(
+					ctx,
+					protocol = "udp",
+					identity_agent = ?identity.agent_id,
+					identity_sandfs = ?identity.sandfs_id,
+					src = %dg.src,
+					dst = %dst,
+					target = %target,
+					rule = %rule,
+					decision = "allow",
+					"sandswap egress decision"
+				);
 				debug!(src = %dg.src, %dst, %target, rule = %rule, "sandswap UDP session allowed");
 				sessions.insert(key, tx);
 				if sessions.len() > 4096 {

@@ -11,6 +11,7 @@ mod http_proxy;
 pub mod identity;
 mod mitm;
 pub mod net;
+pub mod observability;
 pub mod policy;
 pub mod sni;
 mod tcp;
@@ -23,8 +24,21 @@ pub use config::{
 };
 pub use egress::Runtime;
 pub use identity::{SandswapConfig, SandswapDeployment, SandswapIdentity};
+pub use observability::Metrics;
 pub use policy::{
 	CompiledPolicy, Decision, DialTarget, FlowInfo, HttpFlow, HttpMatch, Inspection, PolicyAction,
 	PolicyClient, PolicyDocument, PolicyRequest, PolicyRule, Protocol, RuleEffects,
 };
 pub use sni::{SniResult, parse_sni};
+
+/// Emit an egress audit event. Info-level when `auditLog` is enabled, debug otherwise.
+#[macro_export]
+macro_rules! sandswap_audit {
+	($ctx:expr, $($arg:tt)*) => {{
+		if $ctx.cfg.audit_log {
+			tracing::info!(target: "sandswap::audit", $($arg)*);
+		} else {
+			tracing::debug!(target: "sandswap::audit", $($arg)*);
+		}
+	}};
+}

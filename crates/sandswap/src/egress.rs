@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use agent_core::drain::DrainWatcher;
+use anyhow::Context;
 use ipnet::IpNet;
 use tokio::task::JoinSet;
 
@@ -12,6 +13,7 @@ use crate::config::{CredentialConfig, EgressConfig};
 use crate::identity::{SandswapConfig, SandswapIdentity};
 use crate::mitm::Mitm;
 use crate::net;
+use crate::observability::{Metrics, run_metrics_server};
 use crate::policy::{CompiledPolicy, Decision, DialTarget, FlowInfo, PolicyClient};
 use crate::{tcp, udp};
 
@@ -23,6 +25,7 @@ pub struct EgressContext {
 	pub(crate) policy: PolicyClient,
 	pub(crate) mitm: Option<Arc<Mitm>>,
 	pub(crate) credentials: Arc<HashMap<String, CredentialConfig>>,
+	pub(crate) metrics: Arc<Metrics>,
 }
 
 impl EgressContext {
@@ -38,10 +41,17 @@ impl EgressContext {
 		&self,
 		identity: &SandswapIdentity,
 	) -> Result<Arc<CompiledPolicy>, String> {
+		Metrics::inc(&self.metrics.policy_lookups_total);
 		match self.policy.policy_for(identity).await {
 			Ok(Some(policy)) => Ok(policy),
-			Ok(None) => Err("no policy for identity".to_string()),
-			Err(e) => Err(format!("policy lookup failed: {e}")),
+			Ok(None) => {
+				Metrics::inc(&self.metrics.policy_unknown_total);
+				Err("no policy for identity".to_string())
+			},
+			Err(e) => {
+				Metrics::inc(&self.metrics.policy_failures_total);
+				Err(format!("policy lookup failed: {e}"))
+			},
 		}
 	}
 
@@ -69,6 +79,7 @@ pub struct Runtime {
 	ctx: EgressContext,
 	tcp_listener: Option<std::net::TcpListener>,
 	udp_listener: Option<std::net::UdpSocket>,
+	metrics_listener: Option<std::net::TcpListener>,
 }
 
 impl Runtime {
@@ -98,6 +109,17 @@ impl Runtime {
 		} else {
 			None
 		};
+		let metrics_listener = if let Some(port) = egress.metrics_port {
+			let listener = std::net::TcpListener::bind(("[::]", port))
+				.with_context_anyhow("bind sandswap metrics listener")?;
+			listener
+				.set_nonblocking(true)
+				.context("set metrics listener nonblocking")?;
+			Some(listener)
+		} else {
+			None
+		};
+		let metrics = Arc::new(Metrics::default());
 		let policy = PolicyClient::new(&egress)?;
 		let mitm = egress
 			.mitm
@@ -118,15 +140,22 @@ impl Runtime {
 				policy,
 				mitm,
 				credentials,
+				metrics: metrics.clone(),
 			},
 			tcp_listener,
 			udp_listener,
+			metrics_listener,
 		}))
 	}
 
 	/// Run until the drain signal is received or a listener fails.
 	pub async fn run(self, drain: DrainWatcher) -> anyhow::Result<()> {
 		let mut tasks = JoinSet::new();
+		if let Some(listener) = self.metrics_listener {
+			let metrics = self.ctx.metrics.clone();
+			let drain = drain.clone();
+			tasks.spawn(async move { run_metrics_server(listener, metrics, drain).await });
+		}
 		if let Some(listener) = self.tcp_listener {
 			let ctx = self.ctx.clone();
 			let drain = drain.clone();

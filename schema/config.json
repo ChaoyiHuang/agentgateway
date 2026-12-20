@@ -1314,6 +1314,25 @@
           "minimum": 0,
           "default": null
         },
+        "metricsPort": {
+          "description": "Optional Prometheus metrics HTTP port serving `/metrics` on `[::]:port`. 0/absent disables.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": null
+        },
+        "auditLog": {
+          "description": "Emit structured audit log events at info level for egress decisions. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
         "mitm": {
           "description": "HTTPS interception (MITM) certificate authority settings.",
           "anyOf": [

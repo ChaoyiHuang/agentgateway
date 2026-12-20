@@ -120,6 +120,8 @@
 |`config.sandswap.egress.connectTimeoutMs`|integer|Maximum time to establish an upstream TCP connection, in ms. Default 10000.|
 |`config.sandswap.egress.maxConnections`|integer|Maximum concurrent TCP connections. Default 10000.|
 |`config.sandswap.egress.udpSessionIdleTimeoutMs`|integer|UDP session idle timeout in ms. Default 60000.|
+|`config.sandswap.egress.metricsPort`|integer|Optional Prometheus metrics HTTP port serving `/metrics` on `[::]:port`. 0/absent disables.|
+|`config.sandswap.egress.auditLog`|boolean|Emit structured audit log events at info level for egress decisions. Default false.|
 |`config.sandswap.egress.mitm`|object|HTTPS interception (MITM) certificate authority settings.|
 |`config.sandswap.egress.mitm.enabled`|boolean|Enable HTTPS interception. Defaults to true when this section is present.|
 |`config.sandswap.egress.mitm.caCertFile`|string|PEM file containing the MITM CA certificate (public certificate only).|
