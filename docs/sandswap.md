@@ -300,3 +300,4 @@ upgrades are not supported (HTTP/1.1 upgrades are supported).
   `agent:32,epoch:32` or `agent:32,epoch:16,rand:16` when per-remount
   freshness is required, or `sandfs:32,epoch:32` for per-SandFS freshness.
 - Run `cargo test -p sandswap -p sandswap-policyd` for unit tests.
+- Real single-host pilot validation report: [sandswap-pilot-report.md](sandswap-pilot-report.md).
