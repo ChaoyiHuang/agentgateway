@@ -126,6 +126,7 @@
 |`config.sandswap.egress.mitm.caKeyFile`|string|PEM file containing the MITM CA private key.|
 |`config.sandswap.egress.mitm.leafTtlSeconds`|integer|Leaf certificate TTL in seconds. Default 3600.|
 |`config.sandswap.egress.mitm.cacheCapacity`|integer|Maximum number of cached leaf certificates. Default 1024.|
+|`config.sandswap.egress.mitm.upstreamCaCertFile`|string|Optional PEM file with additional upstream TLS root certificates<br>(private CAs) trusted when connecting to intercepted origins.|
 |`config.sandswap.egress.credentials`|object|Credentials that policy rules may inject into intercepted HTTP requests, keyed by name.|
 |`config.sandswap.egress.credentials.*.header`|string|Request header name to set/replace, e.g. `Authorization`.|
 |`config.sandswap.egress.credentials.*.prefix`|string|Optional prefix, e.g. `"Bearer "`.|

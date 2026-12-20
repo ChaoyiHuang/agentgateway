@@ -97,6 +97,10 @@ pub struct RawSandswapMitm {
 	/// Maximum number of cached leaf certificates. Default 1024.
 	#[serde(default)]
 	pub cache_capacity: Option<usize>,
+	/// Optional PEM file with additional upstream TLS root certificates
+	/// (private CAs) trusted when connecting to intercepted origins.
+	#[serde(default)]
+	pub upstream_ca_cert_file: Option<String>,
 }
 
 /// Raw credential definition for policy-driven header injection.
@@ -177,6 +181,7 @@ pub struct MitmConfig {
 	#[serde(skip)]
 	pub leaf_ttl: Duration,
 	pub cache_capacity: usize,
+	pub upstream_ca_cert_file: Option<PathBuf>,
 }
 
 /// Parsed credential header injection setting.
@@ -281,6 +286,11 @@ impl EgressConfig {
 						3600,
 					)?,
 					cache_capacity: mitm.cache_capacity.unwrap_or(1024).max(1),
+					upstream_ca_cert_file: mitm
+						.upstream_ca_cert_file
+						.map(|path| path.trim().to_string())
+						.filter(|path| !path.is_empty())
+						.map(PathBuf::from),
 				})
 			},
 			None => None,

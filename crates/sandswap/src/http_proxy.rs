@@ -588,4 +588,187 @@ mod tests {
 		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
 		assert!(!contacted.load(std::sync::atomic::Ordering::SeqCst));
 	}
+
+	#[tokio::test]
+	async fn mitm_tls_intercept_forwards_http_with_effects() {
+		use rcgen::{
+			BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+			KeyUsagePurpose,
+		};
+		use rustls::pki_types::pem::PemObject;
+		use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+		let dir = std::env::temp_dir();
+		let nonce = format!(
+			"sandswap-mitm-e2e-{}",
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		);
+		let make_ca = || {
+			let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+			params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+			params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+			params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+			let key = KeyPair::generate().unwrap();
+			let cert = params.self_signed(&key).unwrap();
+			(cert.pem(), key)
+		};
+		let (ca1_pem, ca1_key) = make_ca();
+		let (ca2_pem, ca2_key) = make_ca();
+		let ca1_cert_path = dir.join(format!("{nonce}-ca1.pem"));
+		let ca1_key_path = dir.join(format!("{nonce}-ca1.key"));
+		let ca2_cert_path = dir.join(format!("{nonce}-ca2.pem"));
+		std::fs::write(&ca1_cert_path, &ca1_pem).unwrap();
+		std::fs::write(&ca1_key_path, ca1_key.serialize_pem()).unwrap();
+		std::fs::write(&ca2_cert_path, &ca2_pem).unwrap();
+
+		let issuer2 = rcgen::Issuer::from_ca_cert_pem(&ca2_pem, ca2_key).unwrap();
+		let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+		server_params
+			.distinguished_name
+			.push(DnType::CommonName, "localhost");
+		server_params
+			.key_usages
+			.push(KeyUsagePurpose::DigitalSignature);
+		server_params
+			.extended_key_usages
+			.push(ExtendedKeyUsagePurpose::ServerAuth);
+		let server_key = KeyPair::generate().unwrap();
+		let server_cert = server_params.signed_by(&server_key, &issuer2).unwrap();
+		let mut server_tls = rustls::ServerConfig::builder()
+			.with_no_client_auth()
+			.with_single_cert(
+				vec![server_cert.der().clone()],
+				PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+			)
+			.unwrap();
+		server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+		let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let upstream_addr = upstream_listener.local_addr().unwrap();
+		let upstream_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+		let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+		tokio::spawn(async move {
+			let (tcp, _) = upstream_listener.accept().await.unwrap();
+			let mut tls = upstream_acceptor.accept(tcp).await.unwrap();
+			let mut buf = vec![0u8; 8192];
+			let n = tls.read(&mut buf).await.unwrap();
+			let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+			let _ = tls
+				.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				.await;
+		});
+
+		let mitm = Arc::new(
+			crate::mitm::Mitm::new(&crate::config::MitmConfig {
+				ca_cert_file: ca1_cert_path.clone(),
+				ca_key_file: ca1_key_path.clone(),
+				leaf_ttl: Duration::from_secs(60),
+				cache_capacity: 8,
+				upstream_ca_cert_file: Some(ca2_cert_path.clone()),
+			})
+			.unwrap(),
+		);
+		let mut ctx = test_context(vec![("test-cred", "authorization", "Bearer secret")]);
+		ctx.mitm = Some(mitm.clone());
+		let doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"id": "mitm",
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [upstream_addr.port()],
+				"sni": ["localhost"],
+				"inspection": "tlsIntercept",
+				"http": {
+					"methods": ["GET"],
+					"pathPrefixes": ["/v1/"],
+					"authorities": ["localhost"]
+				},
+				"setHeaders": {"X-Sandswap": "1"},
+				"credentials": ["test-cred"]
+			}]
+		}))
+		.unwrap();
+		let policy =
+			Arc::new(CompiledPolicy::compile(doc, Duration::from_secs(30)).expect("compile policy"));
+		let identity = SandswapIdentity {
+			deployment: None,
+			agent_id: Some("agent-1b2c3d4e".to_string()),
+			sandfs_id: None,
+			epoch: None,
+		};
+		let dst = SocketAddr::from(([127, 0, 0, 1], upstream_addr.port()));
+		let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let downstream_addr = downstream.local_addr().unwrap();
+		let serve_ctx = ctx.clone();
+		let serve_identity = identity.clone();
+		let serve_policy = policy.clone();
+		let serve_mitm = mitm.clone();
+		tokio::spawn(async move {
+			let (stream, _) = downstream.accept().await.unwrap();
+			let _ = serve_tls(
+				stream,
+				Vec::new(),
+				serve_ctx,
+				serve_identity,
+				serve_policy,
+				dst,
+				"localhost".to_string(),
+				serve_mitm,
+			)
+			.await;
+		});
+
+		let mut roots = rustls::RootCertStore::empty();
+		for cert in CertificateDer::pem_slice_iter(ca1_pem.as_bytes()) {
+			roots.add(cert.unwrap()).unwrap();
+		}
+		let mut client_tls = rustls::ClientConfig::builder()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		client_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+		let tcp = tokio::net::TcpStream::connect(downstream_addr)
+			.await
+			.unwrap();
+		let mut client = tokio_rustls::TlsConnector::from(Arc::new(client_tls))
+			.connect(
+				rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap(),
+				tcp,
+			)
+			.await
+			.expect("MITM client handshake should trust the MITM CA");
+		client
+			.write_all(b"GET /v1/test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+			.await
+			.unwrap();
+		let mut response = Vec::new();
+		tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+			.await
+			.expect("response timeout")
+			.unwrap();
+		let response = String::from_utf8_lossy(&response);
+		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+		assert!(response.ends_with("ok"), "{response}");
+		let request = tokio::time::timeout(Duration::from_secs(5), seen_rx)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(request.starts_with("GET /v1/test HTTP/1.1"), "{request}");
+		assert!(
+			request.to_ascii_lowercase().contains("x-sandswap: 1"),
+			"{request}"
+		);
+		assert!(
+			request
+				.to_ascii_lowercase()
+				.contains("authorization: bearer secret"),
+			"{request}"
+		);
+		let _ = std::fs::remove_file(&ca1_cert_path);
+		let _ = std::fs::remove_file(&ca1_key_path);
+		let _ = std::fs::remove_file(&ca2_cert_path);
+	}
 }

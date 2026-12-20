@@ -1426,6 +1426,14 @@
           "format": "uint",
           "minimum": 0,
           "default": null
+        },
+        "upstreamCaCertFile": {
+          "description": "Optional PEM file with additional upstream TLS root certificates\n(private CAs) trusted when connecting to intercepted origins.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,

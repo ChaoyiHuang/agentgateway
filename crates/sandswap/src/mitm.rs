@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::OffsetDateTime;
 
@@ -42,8 +43,18 @@ impl Mitm {
 		for cert in loaded.certs {
 			let _ = roots.add(cert);
 		}
+		if let Some(path) = &cfg.upstream_ca_cert_file {
+			let pem = std::fs::read_to_string(path)
+				.with_context(|| format!("read upstream CA certificate {}", path.display()))?;
+			for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+				let cert = cert.context("parse upstream CA certificate")?;
+				roots
+					.add(cert)
+					.context("add upstream CA certificate to trust store")?;
+			}
+		}
 		if roots.is_empty() {
-			bail!("no native root certificates available for upstream TLS verification");
+			bail!("no root certificates available for upstream TLS verification");
 		}
 		let mut client_config = rustls::ClientConfig::builder()
 			.with_root_certificates(roots)
@@ -156,6 +167,7 @@ mod tests {
 			ca_key_file: ca_key_path.clone(),
 			leaf_ttl: Duration::from_secs(60),
 			cache_capacity: 4,
+			upstream_ca_cert_file: None,
 		})
 		.expect("MITM should build");
 		let first = mitm.server_config("api.example.com").unwrap();

@@ -53,6 +53,7 @@ config:
         caKeyFile: /etc/sandswap/mitm-ca.key
         leafTtlSeconds: 3600
         cacheCapacity: 1024
+        upstreamCaCertFile: /etc/sandswap/upstream-ca.pem  # optional private roots
 ```
 
 `mitm` enables HTTPS interception (`inspection: tlsIntercept` rules). The CA
@@ -60,7 +61,8 @@ private key stays on the gateway; the CA public certificate must be trusted by
 the sandbox rootfs template. Leaf certificates are generated per SNI and
 cached. `credentials` defines named secret headers; prefer `env` over inline
 `value`. Intercepted HTTP requests only negotiate `http/1.1` with the client
-and verifies upstream certificates against the gateway's native trust roots.
+and verifies upstream certificates against the gateway's native trust roots
+(plus optional extra roots from `mitm.upstreamCaCertFile`).
 
 `iidTemplate` uses the same grammar and constraints as sandlot's
 `-iid-template` flag:
@@ -244,7 +246,8 @@ with dynamic CA and HTTP/1.1 per-request rules/header/credential effects,
 plaintext HTTP inspection, UDP/QUIC/DNS, dynamic policy service, default-deny
 and hard blocks. HTTP/2-only clients, WebSocket upgrades, response-body
 inspection and upstream TLS customization (private roots/client certs) are
-not yet supported.
+not yet supported (upstream client certificates and response-body
+inspection are not implemented).
 
 ## Notes
 
