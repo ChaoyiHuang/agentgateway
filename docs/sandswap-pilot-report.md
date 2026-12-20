@@ -1,7 +1,8 @@
 # Sandswap internal production pilot report
 
 Real end-to-end pilot of the Sandswap fork egress gateway on a single host
-using the prebuilt Sandswap binaries from `output/` (no Kubernetes).
+using the Sandswap binaries from `output/` (no Kubernetes), with sandlot
+updated to a build from sandswap PR #126 after the fixes below.
 
 ## Topology
 
@@ -10,9 +11,10 @@ using the prebuilt Sandswap binaries from `output/` (no Kubernetes).
   Ubuntu template), merged `exec,prov` sandlot, memory-store gateway.
 - Guest network: `backend: routed-ipv6`, `v6_prefix: fd00:5341:4e01::/48`,
   `iid_template: agent:32,sandfs:32`, `require_egress_binding: true`,
-  `vm_to_vm: deny`, `egress_baseline: on`.
-  `bind_backend: shm` is also enabled as a Sandswap workaround (see
-  "Findings").
+  `vm_to_vm: deny`, `egress_baseline: on`, `bind_backend` disabled (default).
+  The pilot runs a sandlot binary built from sandswap PR #126 (fixes #124,
+  #125; see "Findings") so neither the Carrier A binding-region workaround
+  nor the anycast-route guard is needed.
 - Egress data plane runs in a dedicated network namespace
   `sandswap-egress` (systemd `NetworkNamespacePath`), connected by veth
   `veth-egw` <-> `veth-egw-ns` (`fd00:5341:4eaa::/64`).
@@ -28,8 +30,8 @@ using the prebuilt Sandswap binaries from `output/` (no Kubernetes).
   `agentgateway` fork (with `sandswap` crate egress runtime) run as systemd
   units `sandswap-egress-policyd.service` and
   `sandswap-egress-gateway.service`; TPROXY/namespace setup is
-  `sandswap-egress-tproxy.service`; anycast-route workaround is
-  `sandswap-egress-anycast-guard.service`.
+  `sandswap-egress-tproxy.service`. The former anycast-route workaround
+  (`sandswap-egress-anycast-guard.service`) is disabled.
 - Test origin for validation: network namespace `pilot-origin` with veth
   `veth-origin` (`2001:db8::1/64`) <-> `veth-origin-srv`
   (`2001:db8::2/64`), running an HTTP origin `2001:db8::2:8080`, UDP echo
@@ -55,6 +57,7 @@ using the prebuilt Sandswap binaries from `output/` (no Kubernetes).
 | HTTPS MITM L7 deny (`/v2/test`): HTTP 403 `sandswap egress denied`; audit decision deny with method/path/authority | Pass |
 | Audit logs: `sandswap::audit` events carry agent/sandfs identity, destination, SNI, rule, decision, HTTP attributes | Pass |
 | Prometheus metrics (`[fd00:5341:4eaa::2]:15090/metrics`): tcp allowed/denied, UDP datagrams/sessions, policy lookups, MITM handshakes, HTTP requests/denials | Pass |
+| Post-fix rerun with fixed sandlot (PR #126): `bind_backend` off, anycast guard disabled; mount stamp present with fresh epoch, guest TCP HTTP 200 `PILOT-OK`, HTTPS MITM `/v1/test` 200 with injected headers/credential and `/v2/test` 403, no global `anycast <subnet>::` route on the TAP | Pass |
 
 Note: busybox `wget --no-check-certificate` in the `rootfs:v1` template
 stalled during the TLS handshake against the MITM listener (client-side
@@ -64,22 +67,16 @@ completed TLS interception and L7 enforcement correctly.
 ## Findings / Sandswap workarounds
 
 1. **Carrier B stamp skipped when Carrier A binding backend is off** —
-   `sandlot/core/binding.go` `publishBindingLocked` returns early when
-   `h.bind == nil` before calling `SetMountIdentity`, so
-   `network-backend=routed-ipv6` + `iid-template` alone produced no identity
-   stamp in this build. Workaround: enable both `bind_backend: shm` and
-   routed-IPv6 (both carriers together are allowed by the contract), or fix
-   sandlot to run the stamp independently of the binding region.
+   fixed in sandswap issue #124 / PR #126. `publishBindingLocked` now runs
+   `SetMountIdentity` with a fresh epoch when `h.bind == nil`, and
+   `initBindingSlot` seeds `bindEpoch` without a binding region. Pilot
+   workaround `bind_backend: shm` is no longer used.
 2. **Guest boot address collides with host subnet-router anycast route** —
-   each TAP has `<subnet>::1/64`; Linux automatically installs a local
-   `anycast <subnet>::` route, and the guest's boot address is
-   `<subnet>::` (all-zero IID). Return packets reverse-NATed to the boot
-   address are delivered to the host input path instead of forwarded to the
-   guest, stalling TCP handshakes. Workaround:
-   `sandswap-egress-anycast-guard.service` removes the `anycast` route for
-   every `tap-*` prefix (`ip -6 route del anycast <addr> dev <tap>`).
-   Production fix should live in sandlot (e.g., avoid the all-zero IID
-   collision or remove the anycast route during provisioning).
+   fixed in sandswap issue #125 / PR #126. Provision and Reclaim now remove
+   the host's automatic local `anycast <subnet>::` route for each TAP's
+   `/64` via rtnetlink, so return traffic to the guest boot address
+   `<subnet>::` is forwarded out the TAP. Pilot workaround
+   `sandswap-egress-anycast-guard.service` is disabled.
 3. **SNAT order vs TPROXY placement** — the identity SNAT is installed in
    postrouting on the sandlot TAP; a TPROXY rule on the same host namespace
    sees the pre-SNAT boot address. Routing sandbox prefix traffic to a
@@ -90,8 +87,9 @@ completed TLS interception and L7 enforcement correctly.
 ## Operational notes for this pilot host
 
 - Services: `sandswap-gateway`, `sandswap-sandlot`,
-  `sandswap-egress-tproxy`, `sandswap-egress-anycast-guard`,
-  `sandswap-egress-policyd`, `sandswap-egress-gateway`.
+  `sandswap-egress-tproxy`, `sandswap-egress-policyd`,
+  `sandswap-egress-gateway` (`sandswap-egress-anycast-guard` disabled after
+  the sandswap fix).
 - Configs: `/etc/sandswap/{gateway,sandlot,egress-gateway,egress-policy}.yaml`;
   test CA/leaf files under `/etc/sandswap/pilot-tls/`; test credential
   `pilot-secret` in `egress-gateway.yaml` must be replaced with a real secret
