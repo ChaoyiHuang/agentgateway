@@ -148,14 +148,14 @@ impl HttpProxy {
 						.split(',')
 						.any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 				}) {
-			return text_response(
+			return self.deny(
 				StatusCode::FORBIDDEN,
 				"sandswap egress: upgrades are not supported",
 			);
 		}
 		let (authority, authority_with_port) = request_authority(&parts);
 		let Some(authority) = authority else {
-			return text_response(StatusCode::BAD_REQUEST, "sandswap egress: missing Host");
+			return self.deny(StatusCode::BAD_REQUEST, "sandswap egress: missing Host");
 		};
 		let flow = FlowInfo {
 			protocol: Protocol::Tcp,
@@ -255,7 +255,7 @@ impl HttpProxy {
 		let uri = match path_and_query.parse::<Uri>() {
 			Ok(uri) => uri,
 			Err(_) => {
-				return text_response(StatusCode::BAD_REQUEST, "sandswap egress: invalid URI");
+				return self.deny(StatusCode::BAD_REQUEST, "sandswap egress: invalid URI");
 			},
 		};
 		let mut upstream_req = Request::new(body);
