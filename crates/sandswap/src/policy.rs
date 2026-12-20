@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use http::header::{HeaderName, HeaderValue};
 use ipnet::IpNet;
+use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
@@ -72,6 +73,29 @@ pub struct PolicyDocument {
 	pub default_action: PolicyAction,
 	#[serde(default)]
 	pub rules: Vec<PolicyRule>,
+	/// Optional per-identity rate limits for new connections/sessions/requests.
+	#[serde(default)]
+	pub rate_limit: Option<RateLimit>,
+}
+
+/// Policy-level per-identity rate limits. Burst defaults to max(rate, 1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RateLimit {
+	#[serde(default)]
+	pub tcp_connections_per_second: Option<f64>,
+	#[serde(default)]
+	pub udp_sessions_per_second: Option<f64>,
+	#[serde(default)]
+	pub http_requests_per_second: Option<f64>,
+	#[serde(default)]
+	pub burst: Option<f64>,
+}
+
+impl RateLimit {
+	pub fn burst_for(&self, rate: f64) -> f64 {
+		self.burst.unwrap_or_else(|| rate.max(1.0))
+	}
 }
 
 impl Default for PolicyDocument {
@@ -82,6 +106,7 @@ impl Default for PolicyDocument {
 			ttl_seconds: 0,
 			default_action: PolicyAction::Deny,
 			rules: Vec::new(),
+			rate_limit: None,
 		}
 	}
 }
@@ -124,6 +149,41 @@ pub struct HttpMatch {
 	/// Default false; upgraded tunnels are pinned to this rule's decision.
 	#[serde(default)]
 	pub allow_upgrades: bool,
+	/// Request body inspection rules (buffer up to maxBytes; block patterns).
+	#[serde(default)]
+	pub request_body: Option<BodyMatch>,
+	/// Response body inspection rules (buffer up to maxBytes; block patterns).
+	#[serde(default)]
+	pub response_body: Option<BodyMatch>,
+}
+
+/// Body inspection settings for intercepted HTTP requests or responses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BodyMatch {
+	/// Maximum body bytes to buffer for inspection. Exceeding is denied.
+	/// Defaults to 1 MiB; values above 64 MiB are rejected.
+	#[serde(default)]
+	pub max_bytes: Option<u64>,
+	/// Case-insensitive regular expressions; a matching body is denied.
+	#[serde(default)]
+	pub block_patterns: Vec<String>,
+}
+
+const DEFAULT_BODY_INSPECTION_MAX_BYTES: u64 = 1024 * 1024;
+const MAX_BODY_INSPECTION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Compiled body inspection matcher.
+#[derive(Debug, Clone)]
+pub struct CompiledBodyMatch {
+	pub max_bytes: usize,
+	patterns: Vec<BytesRegex>,
+}
+
+impl CompiledBodyMatch {
+	pub fn is_blocked(&self, body: &[u8]) -> bool {
+		self.patterns.iter().any(|pattern| pattern.is_match(body))
+	}
 }
 
 /// Intercepted HTTP request attributes for policy evaluation.
@@ -206,6 +266,8 @@ pub struct RuleEffects {
 	pub set_headers: Vec<(HeaderName, HeaderValue)>,
 	pub credentials: Vec<String>,
 	pub allow_upgrades: bool,
+	pub request_body: Option<CompiledBodyMatch>,
+	pub response_body: Option<CompiledBodyMatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +290,7 @@ pub struct CompiledPolicy {
 	pub ttl: Duration,
 	pub default_action: PolicyAction,
 	rules: Vec<CompiledRule>,
+	rate_limit: Option<RateLimit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +375,38 @@ impl SniPattern {
 			},
 		}
 	}
+}
+
+fn compile_body_match(
+	rule_id: &str,
+	kind: &str,
+	match_: Option<BodyMatch>,
+) -> anyhow::Result<Option<CompiledBodyMatch>> {
+	let Some(match_) = match_ else {
+		return Ok(None);
+	};
+	let max_bytes = match_
+		.max_bytes
+		.unwrap_or(DEFAULT_BODY_INSPECTION_MAX_BYTES);
+	if max_bytes == 0 || max_bytes > MAX_BODY_INSPECTION_MAX_BYTES {
+		bail!(
+			"policy rule {rule_id:?}: {kind} body maxBytes must be between 1 and {MAX_BODY_INSPECTION_MAX_BYTES}"
+		);
+	}
+	let mut patterns = Vec::with_capacity(match_.block_patterns.len());
+	for pattern in &match_.block_patterns {
+		let compiled = BytesRegexBuilder::new(pattern)
+			.case_insensitive(true)
+			.build()
+			.with_context(|| {
+				format!("policy rule {rule_id:?}: invalid {kind} body pattern {pattern:?}")
+			})?;
+		patterns.push(compiled);
+	}
+	Ok(Some(CompiledBodyMatch {
+		max_bytes: max_bytes as usize,
+		patterns,
+	}))
 }
 
 impl CompiledRule {
@@ -500,6 +595,16 @@ impl CompiledPolicy {
 				bail!("policy rule {id:?}: http inspection requires protocols: [tcp]");
 			}
 			let allow_upgrades = rule.http.as_ref().is_some_and(|http| http.allow_upgrades);
+			let request_body = compile_body_match(
+				&id,
+				"request",
+				rule.http.as_ref().and_then(|h| h.request_body.clone()),
+			)?;
+			let response_body = compile_body_match(
+				&id,
+				"response",
+				rule.http.as_ref().and_then(|h| h.response_body.clone()),
+			)?;
 			let compiled_http = match rule.http {
 				Some(http) => {
 					let mut methods = Vec::with_capacity(http.methods.len());
@@ -572,8 +677,28 @@ impl CompiledPolicy {
 					set_headers,
 					credentials,
 					allow_upgrades,
+					request_body,
+					response_body,
 				},
 			});
+		}
+		if let Some(limit) = &doc.rate_limit {
+			if let Some(burst) = limit.burst
+				&& (!burst.is_finite() || burst <= 0.0)
+			{
+				bail!("policy rateLimit.burst must be a positive finite number");
+			}
+			for (name, rate) in [
+				("tcpConnectionsPerSecond", limit.tcp_connections_per_second),
+				("udpSessionsPerSecond", limit.udp_sessions_per_second),
+				("httpRequestsPerSecond", limit.http_requests_per_second),
+			] {
+				if let Some(rate) = rate
+					&& (!rate.is_finite() || rate <= 0.0)
+				{
+					bail!("policy rateLimit.{name} must be a positive finite number");
+				}
+			}
 		}
 		Ok(Self {
 			policy_id: doc.policy_id,
@@ -581,6 +706,7 @@ impl CompiledPolicy {
 			ttl,
 			default_action: doc.default_action,
 			rules,
+			rate_limit: doc.rate_limit,
 		})
 	}
 
@@ -642,6 +768,10 @@ impl CompiledPolicy {
 				reason: "no matching rule (default deny)".to_string(),
 			},
 		}
+	}
+
+	pub fn rate_limit(&self) -> Option<&RateLimit> {
+		self.rate_limit.as_ref()
 	}
 
 	pub fn rule_effects(&self, rule_id: &str) -> Option<&RuleEffects> {

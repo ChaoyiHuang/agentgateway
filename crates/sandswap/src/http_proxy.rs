@@ -28,6 +28,7 @@ use crate::mitm::Mitm;
 use crate::net::PrefixStream;
 use crate::observability::Metrics;
 use crate::policy::{CompiledPolicy, Decision, DialTarget, FlowInfo, HttpFlow, Protocol};
+use crate::ratelimit::RateKind;
 
 type ProxyBody = BoxBody<Bytes, io::Error>;
 
@@ -53,7 +54,7 @@ struct ForwardRequest {
 	headers: HeaderMap,
 	path_and_query: String,
 	authority_with_port: Option<String>,
-	body: Incoming,
+	body: ProxyBody,
 	client_version: Version,
 	client_upgrade: Option<OnUpgrade>,
 	upgrade_requested: bool,
@@ -192,6 +193,15 @@ impl HttpProxy {
 			);
 			return self.deny(StatusCode::FORBIDDEN, "sandswap egress denied");
 		};
+		if !self
+			.ctx
+			.check_rate(&self.identity, &self.policy, RateKind::Http)
+		{
+			return self.deny(
+				StatusCode::TOO_MANY_REQUESTS,
+				"sandswap egress: rate limited",
+			);
+		}
 		let Some(effects) = self.policy.rule_effects(&rule) else {
 			return self.deny(
 				StatusCode::FORBIDDEN,
@@ -262,6 +272,32 @@ impl HttpProxy {
 		{
 			headers.insert(HOST, value);
 		}
+		let body = match &effects.request_body {
+			Some(rules) => match read_limited_body(body, rules.max_bytes).await {
+				Ok(bytes) => {
+					if rules.is_blocked(&bytes) {
+						return self.deny(
+							StatusCode::FORBIDDEN,
+							"sandswap egress: request body blocked",
+						);
+					}
+					full_body(bytes)
+				},
+				Err(BodyReadError::TooLarge) => {
+					return self.deny(
+						StatusCode::PAYLOAD_TOO_LARGE,
+						"sandswap egress: request body too large",
+					);
+				},
+				Err(BodyReadError::Read) => {
+					return self.deny(
+						StatusCode::BAD_REQUEST,
+						"sandswap egress: invalid request body",
+					);
+				},
+			},
+			None => body.map_err(io::Error::other).boxed(),
+		};
 		let path_and_query = parts
 			.uri
 			.path_and_query()
@@ -285,13 +321,45 @@ impl HttpProxy {
 			Upstream::Tls { host, port } => self.forward_tls(fwd, host, *port).await,
 			Upstream::Plain { addr } => self.forward_plain(fwd, *addr).await,
 		};
-		match result {
+		let response = match result {
 			Ok(response) => response,
 			Err(e) => {
 				debug!("sandswap egress upstream HTTP error: {e:#}");
-				text_response(StatusCode::BAD_GATEWAY, "sandswap egress upstream error")
+				return text_response(StatusCode::BAD_GATEWAY, "sandswap egress upstream error");
 			},
+		};
+		if let Some(rules) = &effects.response_body
+			&& response.status() != StatusCode::SWITCHING_PROTOCOLS
+		{
+			let (parts, body) = response.into_parts();
+			let bytes = match read_limited_body(body, rules.max_bytes).await {
+				Ok(bytes) => bytes,
+				Err(BodyReadError::TooLarge) => {
+					return self.deny(
+						StatusCode::BAD_GATEWAY,
+						"sandswap egress: response body too large",
+					);
+				},
+				Err(BodyReadError::Read) => {
+					return self.deny(
+						StatusCode::BAD_GATEWAY,
+						"sandswap egress: invalid response body",
+					);
+				},
+			};
+			if rules.is_blocked(&bytes) {
+				return self.deny(
+					StatusCode::FORBIDDEN,
+					"sandswap egress: response body blocked",
+				);
+			}
+			let mut out = Response::new(full_body(bytes));
+			*out.status_mut() = parts.status;
+			*out.version_mut() = parts.version;
+			*out.headers_mut() = parts.headers;
+			return out;
 		}
+		response
 	}
 
 	async fn forward_tls(
@@ -463,10 +531,37 @@ fn response_to_proxy(response: Response<Incoming>, client_version: Version) -> R
 	out
 }
 
-fn text_response(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
-	let body = Full::new(Bytes::from_static(message.as_bytes()))
+enum BodyReadError {
+	TooLarge,
+	Read,
+}
+
+async fn read_limited_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BodyReadError>
+where
+	B: http_body::Body<Data = Bytes> + Unpin,
+{
+	use http_body_util::BodyExt as _;
+	let mut out = Vec::new();
+	while let Some(frame) = body.frame().await {
+		let frame = frame.map_err(|_| BodyReadError::Read)?;
+		if let Some(data) = frame.data_ref() {
+			if out.len().saturating_add(data.len()) > max_bytes {
+				return Err(BodyReadError::TooLarge);
+			}
+			out.extend_from_slice(data);
+		}
+	}
+	Ok(Bytes::from(out))
+}
+
+fn full_body(bytes: Bytes) -> ProxyBody {
+	Full::new(bytes)
 		.map_err(|never| -> io::Error { match never {} })
-		.boxed();
+		.boxed()
+}
+
+fn text_response(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
+	let body = full_body(Bytes::from_static(message.as_bytes()));
 	Response::builder()
 		.status(status)
 		.header(http::header::CONTENT_TYPE, "text/plain")
@@ -603,6 +698,7 @@ mod tests {
 			mitm: None,
 			credentials: Arc::new(creds),
 			metrics: Arc::new(Metrics::default()),
+			rate_limiter: Arc::new(crate::ratelimit::RateLimiter::default()),
 		}
 	}
 
@@ -1206,5 +1302,135 @@ mod tests {
 		let _ = std::fs::remove_file(&ca1_cert_path);
 		let _ = std::fs::remove_file(&ca1_key_path);
 		let _ = std::fs::remove_file(&ca2_cert_path);
+	}
+
+	#[tokio::test]
+	async fn http_inspection_blocks_response_body_pattern() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let upstream_addr = upstream.local_addr().unwrap();
+		tokio::spawn(async move {
+			let (mut socket, _) = upstream.accept().await.unwrap();
+			let mut buf = vec![0u8; 4096];
+			let _ = socket.read(&mut buf).await.unwrap();
+			let body = "contains SECRET data";
+			let response = format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+				body.len(),
+				body
+			);
+			let _ = socket.write_all(response.as_bytes()).await;
+		});
+		let doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"id": "dlp",
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [upstream_addr.port()],
+				"destinationCidrs": ["127.0.0.1/32"],
+				"inspection": "http",
+				"http": {
+					"authorities": ["example.com"],
+					"responseBody": {"maxBytes": 1024, "blockPatterns": ["secret"]}
+				}
+			}]
+		}))
+		.unwrap();
+		let policy = Arc::new(CompiledPolicy::compile(doc, Duration::from_secs(30)).unwrap());
+		let ctx = test_context(Vec::new());
+		let identity = SandswapIdentity {
+			deployment: None,
+			agent_id: Some("agent-1b2c3d4e".to_string()),
+			sandfs_id: None,
+			epoch: None,
+		};
+		let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let downstream_addr = downstream.local_addr().unwrap();
+		tokio::spawn(async move {
+			let (stream, _) = downstream.accept().await.unwrap();
+			let _ = serve_plain(stream, Vec::new(), ctx, identity, policy, upstream_addr).await;
+		});
+		let mut client = tokio::net::TcpStream::connect(downstream_addr)
+			.await
+			.unwrap();
+		client
+			.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+			.await
+			.unwrap();
+		let mut response = Vec::new();
+		tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+			.await
+			.expect("response timeout")
+			.unwrap();
+		let response = String::from_utf8_lossy(&response);
+		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+	}
+
+	#[tokio::test]
+	async fn http_inspection_enforces_request_body_limit() {
+		use http_body_util::BodyExt as _;
+		use tokio::io::AsyncReadExt;
+		let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let upstream_addr = upstream.local_addr().unwrap();
+		let contacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let contacted_server = contacted.clone();
+		tokio::spawn(async move {
+			if let Ok(Ok((mut socket, _))) =
+				tokio::time::timeout(Duration::from_millis(500), upstream.accept()).await
+			{
+				contacted_server.store(true, std::sync::atomic::Ordering::SeqCst);
+				let mut buf = vec![0u8; 4096];
+				let _ = socket.read(&mut buf).await;
+			}
+		});
+		let doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"id": "limit",
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [upstream_addr.port()],
+				"destinationCidrs": ["127.0.0.1/32"],
+				"inspection": "http",
+				"http": {
+					"authorities": ["example.com"],
+					"requestBody": {"maxBytes": 3}
+				}
+			}]
+		}))
+		.unwrap();
+		let policy = Arc::new(CompiledPolicy::compile(doc, Duration::from_secs(30)).unwrap());
+		let ctx = test_context(Vec::new());
+		let identity = SandswapIdentity {
+			deployment: None,
+			agent_id: Some("agent-1b2c3d4e".to_string()),
+			sandfs_id: None,
+			epoch: None,
+		};
+		let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let downstream_addr = downstream.local_addr().unwrap();
+		tokio::spawn(async move {
+			let (stream, _) = downstream.accept().await.unwrap();
+			let _ = serve_plain(stream, Vec::new(), ctx, identity, policy, upstream_addr).await;
+		});
+		let client = tokio::net::TcpStream::connect(downstream_addr)
+			.await
+			.unwrap();
+		let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+			.await
+			.unwrap();
+		tokio::spawn(async move {
+			let _ = conn.await;
+		});
+		let req = Request::builder()
+			.method("POST")
+			.uri("/upload")
+			.header(HOST, "example.com")
+			.body(Full::new(Bytes::from_static(b"abcdef")))
+			.unwrap();
+		let response = sender.send_request(req).await.unwrap();
+		assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+		let _ = response.into_body().collect().await;
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert!(!contacted.load(std::sync::atomic::Ordering::SeqCst));
 	}
 }

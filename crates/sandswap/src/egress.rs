@@ -14,7 +14,8 @@ use crate::identity::{SandswapConfig, SandswapIdentity};
 use crate::mitm::Mitm;
 use crate::net;
 use crate::observability::{Metrics, run_metrics_server};
-use crate::policy::{CompiledPolicy, Decision, DialTarget, FlowInfo, PolicyClient};
+use crate::policy::{CompiledPolicy, PolicyClient};
+use crate::ratelimit::{RateKind, RateLimiter};
 use crate::{tcp, udp};
 
 /// Shared state used by the TCP and UDP data planes.
@@ -26,11 +27,37 @@ pub struct EgressContext {
 	pub(crate) mitm: Option<Arc<Mitm>>,
 	pub(crate) credentials: Arc<HashMap<String, CredentialConfig>>,
 	pub(crate) metrics: Arc<Metrics>,
+	pub(crate) rate_limiter: Arc<RateLimiter>,
 }
 
 impl EgressContext {
 	pub(crate) fn is_blocked(&self, ip: std::net::IpAddr) -> bool {
 		crate::config::is_blocked(&self.cfg.blocked_cidrs, ip)
+	}
+
+	pub(crate) fn check_rate(
+		&self,
+		identity: &SandswapIdentity,
+		policy: &CompiledPolicy,
+		kind: RateKind,
+	) -> bool {
+		let Some(limit) = policy.rate_limit() else {
+			return true;
+		};
+		let rate = match kind {
+			RateKind::Tcp => limit.tcp_connections_per_second,
+			RateKind::Udp => limit.udp_sessions_per_second,
+			RateKind::Http => limit.http_requests_per_second,
+		};
+		let Some(rate) = rate else {
+			return true;
+		};
+		self.rate_limiter.allow(
+			&identity.rate_key(),
+			kind,
+			Some(rate),
+			limit.burst_for(rate),
+		)
 	}
 
 	pub(crate) fn dns_allowed(&self, dst: std::net::SocketAddr) -> bool {
@@ -56,23 +83,6 @@ impl EgressContext {
 				Metrics::inc(&self.metrics.policy_failures_total);
 				Err(format!("policy lookup failed: {e}"))
 			},
-		}
-	}
-
-	/// Resolve policy for `identity` and evaluate `flow` at connection
-	/// establishment. Any policy-service failure is fail-closed.
-	pub(crate) async fn authorize(
-		&self,
-		identity: &SandswapIdentity,
-		flow: FlowInfo<'_>,
-	) -> Result<(DialTarget, String), String> {
-		let policy = self.policy_for(identity).await?;
-		match policy.evaluate_connection(&flow) {
-			Decision::Allow { rule, target } => Ok((target, rule)),
-			Decision::Deny { rule, reason } => Err(format!(
-				"denied by policy {:?}: {reason} (rule {rule:?})",
-				policy.policy_id
-			)),
 		}
 	}
 }
@@ -114,8 +124,10 @@ impl Runtime {
 			None
 		};
 		let metrics_listener = if let Some(port) = egress.metrics_port {
-			let listener = std::net::TcpListener::bind(("[::]", port))
-				.with_context_anyhow("bind sandswap metrics listener")?;
+			let addr =
+				std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
+			let listener =
+				std::net::TcpListener::bind(addr).with_context_anyhow("bind sandswap metrics listener")?;
 			listener
 				.set_nonblocking(true)
 				.context("set metrics listener nonblocking")?;
@@ -124,6 +136,7 @@ impl Runtime {
 			None
 		};
 		let metrics = Arc::new(Metrics::default());
+		let rate_limiter = Arc::new(RateLimiter::default());
 		let policy = PolicyClient::new(&egress)?;
 		let mitm = egress
 			.mitm
@@ -145,6 +158,7 @@ impl Runtime {
 				mitm,
 				credentials,
 				metrics: metrics.clone(),
+				rate_limiter,
 			},
 			tcp_listener,
 			udp_listener,

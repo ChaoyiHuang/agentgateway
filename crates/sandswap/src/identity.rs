@@ -69,6 +69,25 @@ pub struct SandswapDeployment {
 	pub(crate) template: IidTemplate,
 }
 
+impl SandswapIdentity {
+	/// Stable key for per-identity state such as rate-limit buckets.
+	pub fn rate_key(&self) -> String {
+		format!(
+			"{}|{}|{}|{}",
+			self
+				.deployment
+				.map(|value| value.to_string())
+				.unwrap_or_default(),
+			self.agent_id.as_deref().unwrap_or(""),
+			self.sandfs_id.as_deref().unwrap_or(""),
+			self
+				.epoch
+				.map(|value| value.to_string())
+				.unwrap_or_default()
+		)
+	}
+}
+
 impl SandswapConfig {
 	/// Resolve the Sandswap identity carried by a source IP address, if any.
 	///

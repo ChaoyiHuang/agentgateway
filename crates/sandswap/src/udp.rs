@@ -13,7 +13,9 @@ use tracing::debug;
 use crate::egress::EgressContext;
 use crate::net;
 use crate::observability::Metrics;
+use crate::policy::Decision;
 use crate::policy::{DialTarget, FlowInfo, Protocol};
+use crate::ratelimit::RateKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -94,8 +96,8 @@ pub(crate) async fn run(
 					sni: None,
 					http: None,
 				};
-				let (target, rule) = match ctx.authorize(&identity, flow).await {
-					Ok(decision) => decision,
+				let policy = match ctx.policy_for(&identity).await {
+					Ok(policy) => policy,
 					Err(reason) => {
 						Metrics::inc(&ctx.metrics.udp_denied_total);
 						crate::sandswap_audit!(
@@ -105,6 +107,26 @@ pub(crate) async fn run(
 							identity_sandfs = ?identity.sandfs_id,
 							src = %dg.src,
 							dst = %dst,
+							decision = "deny",
+							reason = %reason,
+							"sandswap egress decision"
+						);
+						debug!(src = %dg.src, %dst, "sandswap UDP denied: {reason}");
+						continue;
+					},
+				};
+				let (target, rule) = match policy.evaluate_connection(&flow) {
+					Decision::Allow { rule, target } => (target, rule),
+					Decision::Deny { rule, reason } => {
+						Metrics::inc(&ctx.metrics.udp_denied_total);
+						crate::sandswap_audit!(
+							ctx,
+							protocol = "udp",
+							identity_agent = ?identity.agent_id,
+							identity_sandfs = ?identity.sandfs_id,
+							src = %dg.src,
+							dst = %dst,
+							rule = ?rule,
 							decision = "deny",
 							reason = %reason,
 							"sandswap egress decision"
@@ -158,6 +180,22 @@ pub(crate) async fn run(
 				});
 				if tx.try_send(buf[..dg.len].to_vec()).is_err() {
 					debug!(src = %dg.src, %dst, "sandswap UDP session queue full; dropping datagram");
+				}
+				if !ctx.check_rate(&identity, &policy, RateKind::Udp) {
+					Metrics::inc(&ctx.metrics.udp_denied_total);
+					crate::sandswap_audit!(
+						ctx,
+						protocol = "udp",
+						identity_agent = ?identity.agent_id,
+						identity_sandfs = ?identity.sandfs_id,
+						src = %dg.src,
+						dst = %dst,
+						decision = "deny",
+						reason = "rate limited",
+						"sandswap egress decision"
+					);
+					debug!(src = %dg.src, %dst, "sandswap UDP denied: rate limited");
+					continue;
 				}
 				Metrics::inc(&ctx.metrics.udp_sessions_total);
 				crate::sandswap_audit!(

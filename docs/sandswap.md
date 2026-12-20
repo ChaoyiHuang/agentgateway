@@ -153,6 +153,11 @@ policyId: agent-1b2c3d4e
 generation: 3
 ttlSeconds: 30
 defaultAction: deny
+rateLimit:
+  tcpConnectionsPerSecond: 50
+  udpSessionsPerSecond: 50
+  httpRequestsPerSecond: 200
+  burst: 100
 rules:
   - id: openai-https
     action: allow
@@ -169,6 +174,12 @@ rules:
       methods: [POST]
       pathPrefixes: ["/v1/"]
       authorities: ["api.openai.com"]
+      requestBody:
+        maxBytes: 1048576
+        blockPatterns: ["password"]
+      responseBody:
+        maxBytes: 4194304
+        blockPatterns: ["secret"]
     setHeaders:
       X-Sandswap: "1"
     credentials: ["openai"]
@@ -217,6 +228,12 @@ Rule semantics:
   connection establishment; they deny matching HTTP requests after decryption.
 - SNI rules never match UDP. QUIC/UDP 443 is denied unless an explicit UDP
   rule allows it; DNS over UDP/TCP 53 requires an explicit rule.
+- `http.requestBody` / `http.responseBody` enforce body limits (`maxBytes`,
+  default 1 MiB, max 64 MiB) and case-insensitive regex `blockPatterns`;
+  exceeding or matching is denied (413/403/502). Response-body buffering
+  disables streaming for that rule.
+- `rateLimit` applies per-identity token buckets for new TCP connections, UDP
+  sessions and HTTP requests; exceeding returns 429 (HTTP) or denies the flow.
 - Inspected traffic supports HTTP/1.1 and HTTP/2 (client and upstream negotiate
   ALPN; plaintext HTTP/2 requires prior knowledge and upstream uses HTTP/1.1).
   Upgrade requests (WebSocket) are tunneled only when the matched rule sets
@@ -260,6 +277,10 @@ Requirements:
 - Each UDP session uses an outbound socket from the gateway plus a transparent
   reply socket bound to the original destination so replies reach the sandbox
   with the expected source address.
+- Local privileged end-to-end test (network namespaces + nftables TPROXY +
+  TCP/UDP + identity + policy + metrics):
+  `sudo bash crates/sandswap/tools/tproxy-e2e.sh` after building
+  `cargo build -p sandswap --example egress-server -p sandswap-policyd`.
 
 Current scope: L4 policy for TCP/UDP, TLS SNI passthrough, HTTPS interception
 with dynamic CA and HTTP/1.1 + HTTP/2 per-request rules/header/credential
@@ -267,9 +288,9 @@ effects, WebSocket upgrade tunneling (opt-in per rule via `http.allowUpgrades`),
 plaintext HTTP inspection, UDP/QUIC/DNS (with optional DNS resolver allowlist),
 dynamic policy service (HTTP or TLS/mTLS + bearer token), graceful drain grace
 period, Prometheus metrics, structured audit logging, default-deny and hard
-blocks. Response-body inspection/DLP and QUIC SNI classification are not
-implemented; QUIC remains governed by L4 UDP rules (deny by default to force
-TCP fallback), and HTTP/2 extended CONNECT upgrades are not supported.
+blocks. QUIC SNI classification is not implemented (QUIC remains governed by L4 UDP
+rules; deny by default to force TCP fallback), and HTTP/2 extended CONNECT
+upgrades are not supported (HTTP/1.1 upgrades are supported).
 
 ## Notes
 

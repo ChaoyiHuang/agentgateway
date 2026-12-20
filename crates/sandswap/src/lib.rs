@@ -13,6 +13,7 @@ mod mitm;
 pub mod net;
 pub mod observability;
 pub mod policy;
+pub mod ratelimit;
 pub mod sni;
 mod tcp;
 mod udp;
@@ -26,9 +27,11 @@ pub use egress::Runtime;
 pub use identity::{SandswapConfig, SandswapDeployment, SandswapIdentity};
 pub use observability::Metrics;
 pub use policy::{
-	CompiledPolicy, Decision, DialTarget, FlowInfo, HttpFlow, HttpMatch, Inspection, PolicyAction,
-	PolicyClient, PolicyDocument, PolicyRequest, PolicyRule, Protocol, RuleEffects,
+	BodyMatch, CompiledBodyMatch, CompiledPolicy, Decision, DialTarget, FlowInfo, HttpFlow,
+	HttpMatch, Inspection, PolicyAction, PolicyClient, PolicyDocument, PolicyRequest, PolicyRule,
+	Protocol, RateLimit, RuleEffects,
 };
+pub use ratelimit::{RateKind, RateLimiter};
 pub use sni::{SniResult, parse_sni};
 
 /// Emit an egress audit event. Info-level when `auditLog` is enabled, debug otherwise.

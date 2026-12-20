@@ -14,6 +14,11 @@ selectors:
       generation: 1
       ttlSeconds: 30
       defaultAction: deny
+      rateLimit:
+        tcpConnectionsPerSecond: 50
+        udpSessionsPerSecond: 50
+        httpRequestsPerSecond: 200
+        burst: 100
       rules:
         - id: openai-https
           action: allow
@@ -30,6 +35,12 @@ selectors:
             methods: [POST]
             pathPrefixes: ["/v1/"]
             authorities: ["api.openai.com"]
+            requestBody:
+              maxBytes: 1048576
+              blockPatterns: ["password"]
+            responseBody:
+              maxBytes: 4194304
+              blockPatterns: ["secret"]
           setHeaders:
             X-Sandswap: "1"
           credentials: ["openai"]

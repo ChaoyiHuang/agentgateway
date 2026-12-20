@@ -16,11 +16,13 @@ bytes.workspace = true
 cel.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+http-body.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 ipnet.workspace = true
 libc.workspace = true
 rcgen.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 rustls-native-certs.workspace = true

@@ -15,6 +15,7 @@ use crate::egress::{EgressContext, dial_hostname};
 use crate::net::PrefixStream;
 use crate::observability::Metrics;
 use crate::policy::{Decision, DialTarget, FlowInfo, Protocol};
+use crate::ratelimit::RateKind;
 use crate::sni::{SniResult, parse_sni};
 
 pub(crate) async fn run(
@@ -144,6 +145,22 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 	};
 	let (rule, target) = match policy.evaluate_connection(&flow) {
 		Decision::Allow { rule, target } => {
+			if !ctx.check_rate(&identity, &policy, RateKind::Tcp) {
+				Metrics::inc(&ctx.metrics.tcp_denied_total);
+				crate::sandswap_audit!(
+					ctx,
+					protocol = "tcp",
+					identity_agent = ?identity.agent_id,
+					identity_sandfs = ?identity.sandfs_id,
+					peer = %peer,
+					dst = %dst,
+					decision = "deny",
+					reason = "rate limited",
+					"sandswap egress decision"
+				);
+				debug!(%peer, %dst, "sandswap egress denied: rate limited");
+				return;
+			}
 			Metrics::inc(&ctx.metrics.tcp_allowed_total);
 			crate::sandswap_audit!(
 				ctx,
