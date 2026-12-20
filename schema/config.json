@@ -1313,6 +1313,24 @@
           "format": "uint64",
           "minimum": 0,
           "default": null
+        },
+        "mitm": {
+          "description": "HTTPS interception (MITM) certificate authority settings.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSandswapMitm"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "credentials": {
+          "description": "Credentials that policy rules may inject into intercepted HTTP requests, keyed by name.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RawSandswapCredential"
+          }
         }
       },
       "additionalProperties": false
@@ -1367,6 +1385,91 @@
       "additionalProperties": false,
       "required": [
         "url"
+      ]
+    },
+    "RawSandswapMitm": {
+      "description": "Raw HTTPS interception (MITM) settings.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable HTTPS interception. Defaults to true when this section is present.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "caCertFile": {
+          "description": "PEM file containing the MITM CA certificate (public certificate only).",
+          "type": "string"
+        },
+        "caKeyFile": {
+          "description": "PEM file containing the MITM CA private key.",
+          "type": "string"
+        },
+        "leafTtlSeconds": {
+          "description": "Leaf certificate TTL in seconds. Default 3600.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "cacheCapacity": {
+          "description": "Maximum number of cached leaf certificates. Default 1024.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caCertFile",
+        "caKeyFile"
+      ]
+    },
+    "RawSandswapCredential": {
+      "description": "Raw credential definition for policy-driven header injection.",
+      "type": "object",
+      "properties": {
+        "header": {
+          "description": "Request header name to set/replace, e.g. `Authorization`.",
+          "type": "string"
+        },
+        "prefix": {
+          "description": "Optional prefix, e.g. `\"Bearer \"`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "value": {
+          "description": "Literal secret value (prefer `env` in production).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "env": {
+          "description": "Environment variable holding the secret value.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "header"
       ]
     },
     "StringOrInt": {

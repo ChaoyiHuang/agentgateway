@@ -1,9 +1,12 @@
 //! Sandswap configuration: identity deployments and the egress runtime settings.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use http::header::{HeaderName, HeaderValue};
 use ipnet::{IpNet, Ipv6Net};
 
 use crate::identity::{IidTemplate, SandswapConfig, SandswapDeployment};
@@ -68,6 +71,50 @@ pub struct RawSandswapEgress {
 	/// UDP session idle timeout in ms. Default 60000.
 	#[serde(default)]
 	pub udp_session_idle_timeout_ms: Option<u64>,
+	/// HTTPS interception (MITM) certificate authority settings.
+	#[serde(default)]
+	pub mitm: Option<RawSandswapMitm>,
+	/// Credentials that policy rules may inject into intercepted HTTP requests, keyed by name.
+	#[serde(default)]
+	pub credentials: HashMap<String, RawSandswapCredential>,
+}
+
+/// Raw HTTPS interception (MITM) settings.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RawSandswapMitm {
+	/// Enable HTTPS interception. Defaults to true when this section is present.
+	#[serde(default)]
+	pub enabled: Option<bool>,
+	/// PEM file containing the MITM CA certificate (public certificate only).
+	pub ca_cert_file: String,
+	/// PEM file containing the MITM CA private key.
+	pub ca_key_file: String,
+	/// Leaf certificate TTL in seconds. Default 3600.
+	#[serde(default)]
+	pub leaf_ttl_seconds: Option<u64>,
+	/// Maximum number of cached leaf certificates. Default 1024.
+	#[serde(default)]
+	pub cache_capacity: Option<usize>,
+}
+
+/// Raw credential definition for policy-driven header injection.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RawSandswapCredential {
+	/// Request header name to set/replace, e.g. `Authorization`.
+	pub header: String,
+	/// Optional prefix, e.g. `"Bearer "`.
+	#[serde(default)]
+	pub prefix: Option<String>,
+	/// Literal secret value (prefer `env` in production).
+	#[serde(default)]
+	pub value: Option<String>,
+	/// Environment variable holding the secret value.
+	#[serde(default)]
+	pub env: Option<String>,
 }
 
 /// Raw dynamic policy service settings.
@@ -115,6 +162,28 @@ pub struct EgressConfig {
 	pub max_connections: usize,
 	#[serde(skip)]
 	pub udp_session_idle_timeout: Duration,
+	#[serde(skip)]
+	pub mitm: Option<MitmConfig>,
+	#[serde(skip)]
+	pub credentials: HashMap<String, CredentialConfig>,
+}
+
+/// Parsed MITM configuration.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MitmConfig {
+	pub ca_cert_file: PathBuf,
+	pub ca_key_file: PathBuf,
+	#[serde(skip)]
+	pub leaf_ttl: Duration,
+	pub cache_capacity: usize,
+}
+
+/// Parsed credential header injection setting.
+#[derive(Debug, Clone)]
+pub struct CredentialConfig {
+	pub header: HeaderName,
+	pub value: HeaderValue,
 }
 
 impl SandswapConfig {
@@ -195,6 +264,58 @@ impl EgressConfig {
 			}
 		}
 
+		let mitm = match raw.mitm {
+			Some(mitm) if !mitm.enabled.unwrap_or(true) => None,
+			Some(mitm) => {
+				let ca_cert_file = mitm.ca_cert_file.trim();
+				let ca_key_file = mitm.ca_key_file.trim();
+				if ca_cert_file.is_empty() || ca_key_file.is_empty() {
+					bail!("config.sandswap.egress.mitm: caCertFile and caKeyFile must not be empty");
+				}
+				Some(MitmConfig {
+					ca_cert_file: PathBuf::from(ca_cert_file),
+					ca_key_file: PathBuf::from(ca_key_file),
+					leaf_ttl: seconds(
+						"config.sandswap.egress.mitm.leafTtlSeconds",
+						mitm.leaf_ttl_seconds,
+						3600,
+					)?,
+					cache_capacity: mitm.cache_capacity.unwrap_or(1024).max(1),
+				})
+			},
+			None => None,
+		};
+		let mut credentials = HashMap::new();
+		for (name, raw_credential) in raw.credentials {
+			let name = name.trim().to_string();
+			if name.is_empty() {
+				bail!("config.sandswap.egress.credentials: name must not be empty");
+			}
+			let header = HeaderName::from_bytes(raw_credential.header.trim().as_bytes())
+				.with_context(|| format!("credential {name:?}: invalid header"))?;
+			let secret = match (raw_credential.value, raw_credential.env) {
+				(Some(value), None) => value,
+				(None, Some(env)) => {
+					let env = env.trim();
+					if env.is_empty() {
+						bail!("credential {name:?}: env must not be empty");
+					}
+					std::env::var(env).with_context(|| {
+						format!("credential {name:?}: environment variable {env:?} is not set")
+					})?
+				},
+				(Some(_), Some(_)) => {
+					bail!("credential {name:?}: set exactly one of value or env")
+				},
+				(None, None) => bail!("credential {name:?}: one of value or env is required"),
+			};
+			let full = format!("{}{secret}", raw_credential.prefix.unwrap_or_default());
+			let mut value = HeaderValue::from_str(&full)
+				.with_context(|| format!("credential {name:?}: invalid header value"))?;
+			value.set_sensitive(true);
+			credentials.insert(name, CredentialConfig { header, value });
+		}
+
 		Ok(Self {
 			tcp_port,
 			udp_port,
@@ -232,6 +353,8 @@ impl EgressConfig {
 				raw.udp_session_idle_timeout_ms,
 				60000,
 			)?,
+			mitm,
+			credentials,
 		})
 	}
 }

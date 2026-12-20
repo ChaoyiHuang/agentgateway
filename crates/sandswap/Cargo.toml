@@ -12,14 +12,25 @@ schema = ["dep:schemars"]
 [dependencies]
 agent-core.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 cel.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 ipnet.workspace = true
 libc.workspace = true
+rcgen.workspace = true
 reqwest.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
+time.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
 tracing.workspace = true
 vector-map.workspace = true
 schemars = { workspace = true, optional = true }

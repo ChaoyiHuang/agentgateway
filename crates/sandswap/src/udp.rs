@@ -76,6 +76,7 @@ pub(crate) async fn run(
 					protocol: Protocol::Udp,
 					destination: dst,
 					sni: None,
+					http: None,
 				};
 				let (target, rule) = match ctx.authorize(&identity, flow).await {
 					Ok(decision) => decision,
@@ -86,8 +87,8 @@ pub(crate) async fn run(
 				};
 				let target = match target {
 					DialTarget::Original(target) => target,
-					DialTarget::Sni { .. } => {
-						debug!(src = %dg.src, %dst, "sandswap UDP denied: SNI dial target is not valid for UDP");
+					_ => {
+						debug!(src = %dg.src, %dst, "sandswap UDP denied: inspection dial target is not valid for UDP");
 						continue;
 					},
 				};

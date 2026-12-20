@@ -1,16 +1,18 @@
 //! Sandswap egress runtime: transparent IPv6 TCP/UDP interception, identity
 //! resolution, dynamic policy enforcement and SNI passthrough.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use agent_core::drain::DrainWatcher;
 use ipnet::IpNet;
 use tokio::task::JoinSet;
 
-use crate::config::EgressConfig;
+use crate::config::{CredentialConfig, EgressConfig};
 use crate::identity::{SandswapConfig, SandswapIdentity};
+use crate::mitm::Mitm;
 use crate::net;
-use crate::policy::{Decision, DialTarget, FlowInfo, PolicyClient, Protocol};
+use crate::policy::{CompiledPolicy, Decision, DialTarget, FlowInfo, PolicyClient};
 use crate::{tcp, udp};
 
 /// Shared state used by the TCP and UDP data planes.
@@ -19,6 +21,8 @@ pub struct EgressContext {
 	pub(crate) cfg: Arc<EgressConfig>,
 	pub(crate) identities: Arc<SandswapConfig>,
 	pub(crate) policy: PolicyClient,
+	pub(crate) mitm: Option<Arc<Mitm>>,
+	pub(crate) credentials: Arc<HashMap<String, CredentialConfig>>,
 }
 
 impl EgressContext {
@@ -30,19 +34,26 @@ impl EgressContext {
 		self.identities.identify(peer)
 	}
 
-	/// Resolve policy for `identity` and evaluate `flow`. Any policy-service
-	/// failure is fail-closed (returns `Err`).
+	pub(crate) async fn policy_for(
+		&self,
+		identity: &SandswapIdentity,
+	) -> Result<Arc<CompiledPolicy>, String> {
+		match self.policy.policy_for(identity).await {
+			Ok(Some(policy)) => Ok(policy),
+			Ok(None) => Err("no policy for identity".to_string()),
+			Err(e) => Err(format!("policy lookup failed: {e}")),
+		}
+	}
+
+	/// Resolve policy for `identity` and evaluate `flow` at connection
+	/// establishment. Any policy-service failure is fail-closed.
 	pub(crate) async fn authorize(
 		&self,
 		identity: &SandswapIdentity,
 		flow: FlowInfo<'_>,
 	) -> Result<(DialTarget, String), String> {
-		let policy = match self.policy.policy_for(identity).await {
-			Ok(Some(policy)) => policy,
-			Ok(None) => return Err("no policy for identity".to_string()),
-			Err(e) => return Err(format!("policy lookup failed: {e}")),
-		};
-		match policy.evaluate(&flow) {
+		let policy = self.policy_for(identity).await?;
+		match policy.evaluate_connection(&flow) {
 			Decision::Allow { rule, target } => Ok((target, rule)),
 			Decision::Deny { rule, reason } => Err(format!(
 				"denied by policy {:?}: {reason} (rule {rule:?})",
@@ -88,6 +99,13 @@ impl Runtime {
 			None
 		};
 		let policy = PolicyClient::new(&egress)?;
+		let mitm = egress
+			.mitm
+			.as_ref()
+			.map(Mitm::new)
+			.transpose()?
+			.map(Arc::new);
+		let credentials = Arc::new(egress.credentials.clone());
 		let identities = Arc::new(SandswapConfig {
 			deployments,
 			egress: None,
@@ -98,6 +116,8 @@ impl Runtime {
 				cfg,
 				identities,
 				policy,
+				mitm,
+				credentials,
 			},
 			tcp_listener,
 			udp_listener,
@@ -184,10 +204,4 @@ pub(crate) async fn dial_hostname(
 		}
 	}
 	Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no address resolved for {host}")))
-}
-
-/// Helper `Protocol` alias to keep module imports small.
-#[allow(dead_code)]
-pub(crate) fn _protocol_tcp() -> Protocol {
-	Protocol::Tcp
 }

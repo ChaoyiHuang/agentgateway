@@ -120,6 +120,17 @@
 |`config.sandswap.egress.connectTimeoutMs`|integer|Maximum time to establish an upstream TCP connection, in ms. Default 10000.|
 |`config.sandswap.egress.maxConnections`|integer|Maximum concurrent TCP connections. Default 10000.|
 |`config.sandswap.egress.udpSessionIdleTimeoutMs`|integer|UDP session idle timeout in ms. Default 60000.|
+|`config.sandswap.egress.mitm`|object|HTTPS interception (MITM) certificate authority settings.|
+|`config.sandswap.egress.mitm.enabled`|boolean|Enable HTTPS interception. Defaults to true when this section is present.|
+|`config.sandswap.egress.mitm.caCertFile`|string|PEM file containing the MITM CA certificate (public certificate only).|
+|`config.sandswap.egress.mitm.caKeyFile`|string|PEM file containing the MITM CA private key.|
+|`config.sandswap.egress.mitm.leafTtlSeconds`|integer|Leaf certificate TTL in seconds. Default 3600.|
+|`config.sandswap.egress.mitm.cacheCapacity`|integer|Maximum number of cached leaf certificates. Default 1024.|
+|`config.sandswap.egress.credentials`|object|Credentials that policy rules may inject into intercepted HTTP requests, keyed by name.|
+|`config.sandswap.egress.credentials.*.header`|string|Request header name to set/replace, e.g. `Authorization`.|
+|`config.sandswap.egress.credentials.*.prefix`|string|Optional prefix, e.g. `"Bearer "`.|
+|`config.sandswap.egress.credentials.*.value`|string|Literal secret value (prefer `env` in production).|
+|`config.sandswap.egress.credentials.*.env`|string|Environment variable holding the secret value.|
 |`config.sensitiveHeaders`|[]string|Additional request headers whose values should be redacted from trace and debug output.|
 |`config.customFunctions`|string|Custom CEL functions available to all CEL expressions. These can define re-usable snippets that<br>can be used in any expressions.<br>Configure as a block string containing one or more definitions, for example:<br>`customFunctions: |`<br>`  isInternal() { request.headers["x-env"] == "internal" }`<br>`  this.joined(prefix, parts...) { prefix + this + parts.join("") }`|
 |`config.connectionTerminationDeadline`|string|Maximum time to wait for connections to close gracefully during shutdown.|

@@ -43,7 +43,24 @@ config:
       connectTimeoutMs: 10000
       maxConnections: 10000
       udpSessionIdleTimeoutMs: 60000
+      credentials:
+        openai:
+          header: Authorization
+          prefix: "Bearer "
+          env: OPENAI_API_KEY
+      mitm:
+        caCertFile: /etc/sandswap/mitm-ca.pem
+        caKeyFile: /etc/sandswap/mitm-ca.key
+        leafTtlSeconds: 3600
+        cacheCapacity: 1024
 ```
+
+`mitm` enables HTTPS interception (`inspection: tlsIntercept` rules). The CA
+private key stays on the gateway; the CA public certificate must be trusted by
+the sandbox rootfs template. Leaf certificates are generated per SNI and
+cached. `credentials` defines named secret headers; prefer `env` over inline
+`value`. Intercepted HTTP requests only negotiate `http/1.1` with the client
+and verifies upstream certificates against the gateway's native trust roots.
 
 `iidTemplate` uses the same grammar and constraints as sandlot's
 `-iid-template` flag:
@@ -123,6 +140,28 @@ rules:
     protocols: [tcp]
     ports: [443]
     sni: ["api.openai.com", "*.openai.com"]
+  - id: openai-mitm
+    action: allow
+    protocols: [tcp]
+    ports: [443]
+    sni: ["api.openai.com"]
+    inspection: tlsIntercept
+    http:
+      methods: [POST]
+      pathPrefixes: ["/v1/"]
+      authorities: ["api.openai.com"]
+    setHeaders:
+      X-Sandswap: "1"
+    credentials: ["openai"]
+  - id: plain-http
+    action: allow
+    protocols: [tcp]
+    ports: [80]
+    destinationCidrs: ["203.0.113.0/24"]
+    inspection: http
+    http:
+      authorities: ["packages.example.com"]
+      pathPrefixes: ["/public/"]
   - id: dns
     action: allow
     protocols: [udp, tcp]
@@ -140,14 +179,27 @@ Rule semantics:
   sniffed TLS SNI (exact hostname, `*.example.com` suffix wildcard, or `*`).
 - **Deny rules override allow rules.** If no rule matches, `defaultAction`
   applies (default: deny).
-- A rule with `sni` is a **TLS SNI passthrough** rule: on match, the gateway
+- A rule with `sni` defaults to **TLS SNI passthrough**: on match, the gateway
   dials the resolved SNI hostname at the original destination port (never the
   client-chosen IP), and re-checks the resolved addresses against the blocked
   CIDR list.
-- A rule without `sni` is an L4 rule: on match, the gateway dials the original
-  destination address (IPv4 or IPv6).
+- Setting `inspection: tlsIntercept` (or adding HTTP constraints/effects to an
+  SNI rule) enables **HTTPS interception**: the gateway terminates TLS with a
+  cached leaf certificate for the SNI, applies per-request `http` rules and
+  `setHeaders`/`credentials` effects, and connects upstream with TLS
+  verification of the SNI host. When `http.authorities` is empty the request
+  authority must equal the TLS SNI host.
+- `inspection: http` inspects plaintext HTTP; it requires `protocols: [tcp]`,
+  non-empty `destinationCidrs`, and non-empty `http.authorities`. The gateway
+  dials the original destination.
+- A rule without `sni` and without HTTP fields is an L4 rule: on match, the
+  gateway dials the original destination address (IPv4 or IPv6).
+- Request-level deny rules with `http` constraints are not applied at
+  connection establishment; they deny matching HTTP requests after decryption.
 - SNI rules never match UDP. QUIC/UDP 443 is denied unless an explicit UDP
   rule allows it; DNS over UDP/TCP 53 requires an explicit rule.
+- HTTP inspection only supports HTTP/1.1 request forwarding; upgrade requests
+  (WebSocket/CONNECT) are rejected with 403.
 - Built-in blocked CIDRs (loopback, link-local, cloud metadata IPv4/IPv6,
   multicast, unspecified) are always denied before policy evaluation.
   `extraBlockedCidrs` adds deployment-specific blocks (cluster/storage ranges).
@@ -187,9 +239,12 @@ Requirements:
   reply socket bound to the original destination so replies reach the sandbox
   with the expected source address.
 
-Current scope: L4 policy for TCP/UDP, TLS SNI passthrough, UDP/QUIC/DNS,
-dynamic policy service, default-deny and hard blocks. HTTPS MITM/HTTP L7
-inspection and credential injection are not part of this phase.
+Current scope: L4 policy for TCP/UDP, TLS SNI passthrough, HTTPS interception
+with dynamic CA and HTTP/1.1 per-request rules/header/credential effects,
+plaintext HTTP inspection, UDP/QUIC/DNS, dynamic policy service, default-deny
+and hard blocks. HTTP/2-only clients, WebSocket upgrades, response-body
+inspection and upstream TLS customization (private roots/client certs) are
+not yet supported.
 
 ## Notes
 

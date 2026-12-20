@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 
 use crate::egress::{EgressContext, dial_hostname};
 use crate::net::PrefixStream;
-use crate::policy::{DialTarget, FlowInfo, Protocol};
+use crate::policy::{Decision, DialTarget, FlowInfo, Protocol};
 use crate::sni::{SniResult, parse_sni};
 
 pub(crate) async fn run(
@@ -91,38 +91,78 @@ async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, ctx: EgressC
 		protocol: Protocol::Tcp,
 		destination: dst,
 		sni: sni.as_deref(),
+		http: None,
 	};
-	let (target, rule) = match ctx.authorize(&identity, flow).await {
-		Ok(decision) => decision,
+	let policy = match ctx.policy_for(&identity).await {
+		Ok(policy) => policy,
 		Err(reason) => {
-			debug!(%peer, %dst, sni = ?sni, "sandswap egress denied: {reason}");
+			debug!(%peer, %dst, "sandswap egress denied: {reason}");
 			return;
 		},
 	};
-
-	let upstream = match &target {
+	let (rule, target) = match policy.evaluate_connection(&flow) {
+		Decision::Allow { rule, target } => (rule, target),
+		Decision::Deny { rule, reason } => {
+			debug!(%peer, %dst, sni = ?sni, "sandswap egress denied: {reason} (rule {rule:?})");
+			return;
+		},
+	};
+	match target {
+		DialTarget::TlsIntercept { host, .. } => {
+			let Some(mitm) = ctx.mitm.clone() else {
+				debug!(%peer, %dst, sni = ?sni, "sandswap egress denied: TLS interception requested but MITM is not configured");
+				return;
+			};
+			if let Err(e) =
+				crate::http_proxy::serve_tls(stream, prefix, ctx, identity, policy, dst, host, mitm).await
+			{
+				debug!(%peer, %dst, sni = ?sni, "sandswap HTTPS inspection ended: {e}");
+			}
+			return;
+		},
+		DialTarget::HttpOriginal(dial_dst) => {
+			if let Err(e) =
+				crate::http_proxy::serve_plain(stream, prefix, ctx, identity, policy, dial_dst).await
+			{
+				debug!(%peer, %dst, "sandswap HTTP inspection ended: {e}");
+			}
+			return;
+		},
 		DialTarget::Original(target) => {
 			if ctx.is_blocked(target.ip()) {
 				debug!(%peer, %dst, "sandswap egress denied: blocked dial destination");
 				return;
 			}
-			dial_original(*target, ctx.cfg.connect_timeout).await
+			let upstream = dial_original(target, ctx.cfg.connect_timeout).await;
+			match upstream {
+				Ok(mut upstream) => {
+					debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap TCP passthrough allowed");
+					let mut downstream = PrefixStream::new(stream, prefix);
+					if let Err(e) = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await {
+						debug!(%peer, %dst, "sandswap TCP proxy ended: {e}");
+					}
+				},
+				Err(e) => {
+					debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap egress upstream connect failed: {e}");
+				},
+			}
 		},
 		DialTarget::Sni { host, port } => {
-			dial_hostname(host, *port, ctx.cfg.connect_timeout, &ctx.cfg.blocked_cidrs).await
+			let upstream =
+				dial_hostname(&host, port, ctx.cfg.connect_timeout, &ctx.cfg.blocked_cidrs).await;
+			match upstream {
+				Ok(mut upstream) => {
+					debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap TCP passthrough allowed");
+					let mut downstream = PrefixStream::new(stream, prefix);
+					if let Err(e) = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await {
+						debug!(%peer, %dst, "sandswap TCP proxy ended: {e}");
+					}
+				},
+				Err(e) => {
+					debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap egress upstream connect failed: {e}");
+				},
+			}
 		},
-	};
-	let mut upstream = match upstream {
-		Ok(stream) => stream,
-		Err(e) => {
-			debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap egress upstream connect failed: {e}");
-			return;
-		},
-	};
-	debug!(%peer, %dst, sni = ?sni, rule = %rule, "sandswap TCP passthrough allowed");
-	let mut downstream = PrefixStream::new(stream, prefix);
-	if let Err(e) = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await {
-		debug!(%peer, %dst, "sandswap TCP proxy ended: {e}");
 	}
 }
 

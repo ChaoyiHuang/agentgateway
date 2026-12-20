@@ -1,11 +1,12 @@
 //! Dynamic egress policy model, evaluation and policy-service client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use http::header::{HeaderName, HeaderValue};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
@@ -93,11 +94,50 @@ pub enum PolicyAction {
 	Deny,
 }
 
+/// How a rule may inspect traffic after the L4/SNI match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Inspection {
+	/// Raw TCP or TLS SNI passthrough without decryption.
+	Passthrough,
+	/// Terminate TLS with a CA-issued certificate and inspect HTTP requests.
+	TlsIntercept,
+	/// Inspect plaintext HTTP requests.
+	Http,
+}
+
+/// HTTP request constraints for intercepted requests.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HttpMatch {
+	/// Allowed HTTP methods (case-insensitive); empty means any method.
+	#[serde(default)]
+	pub methods: Vec<String>,
+	/// Allowed path prefixes; empty means any path.
+	#[serde(default)]
+	pub path_prefixes: Vec<String>,
+	/// Allowed authority host patterns (exact, `*.example.com`, or `*`).
+	/// Empty means the request authority must equal the TLS SNI host.
+	#[serde(default)]
+	pub authorities: Vec<String>,
+}
+
+/// Intercepted HTTP request attributes for policy evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpFlow<'a> {
+	pub method: &'a str,
+	pub path: &'a str,
+	/// Request authority host (Host header or absolute URI), lowercased without port.
+	pub authority: Option<&'a str>,
+}
+
 /// One policy rule. Deny rules override allow rules.
 ///
-/// A rule with `sni` set is a TLS SNI passthrough rule: it matches only when
+/// A rule with `sni` set defaults to TLS SNI passthrough: it matches only when
 /// the connection carries a matching SNI, and the gateway dials the resolved
-/// SNI hostname rather than the client-chosen destination IP.
+/// SNI hostname rather than the client-chosen destination IP. Adding
+/// `inspection: tlsIntercept` (or HTTP constraints/effects) enables HTTPS
+/// interception and per-request HTTP rules.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyRule {
@@ -116,6 +156,19 @@ pub struct PolicyRule {
 	/// TLS SNI patterns: exact hostname, `*.example.com` suffix wildcard, or `*`.
 	#[serde(default)]
 	pub sni: Vec<String>,
+	/// Inspection mode. Defaults to passthrough for SNI rules and HTTP
+	/// inspection when HTTP constraints/effects are present on non-SNI rules.
+	#[serde(default)]
+	pub inspection: Option<Inspection>,
+	/// HTTP request constraints, valid with `tlsIntercept` or `http` inspection.
+	#[serde(default)]
+	pub http: Option<HttpMatch>,
+	/// Request headers set/replaced on intercepted HTTP requests.
+	#[serde(default)]
+	pub set_headers: HashMap<String, String>,
+	/// Credential names injected into intercepted HTTP requests.
+	#[serde(default)]
+	pub credentials: Vec<String>,
 }
 
 /// Information about one flow used for policy evaluation.
@@ -126,6 +179,8 @@ pub struct FlowInfo<'a> {
 	pub destination: SocketAddr,
 	/// TLS SNI, when TCP and sniffed.
 	pub sni: Option<&'a str>,
+	/// HTTP request attributes during request-phase (intercepted) evaluation.
+	pub http: Option<HttpFlow<'a>>,
 }
 
 /// Where an allowed flow should be dialed.
@@ -133,8 +188,19 @@ pub struct FlowInfo<'a> {
 pub enum DialTarget {
 	/// Dial the original destination socket address.
 	Original(SocketAddr),
-	/// Dial the resolved SNI hostname at `port`.
+	/// Dial the resolved SNI hostname at `port` (TLS passthrough).
 	Sni { host: String, port: u16 },
+	/// Terminate TLS for `host` and proxy HTTP requests upstream.
+	TlsIntercept { host: String, port: u16 },
+	/// Inspect plaintext HTTP and dial the original destination.
+	HttpOriginal(SocketAddr),
+}
+
+/// Effects attached to an allow rule, applied to intercepted HTTP requests.
+#[derive(Debug, Clone, Default)]
+pub struct RuleEffects {
+	pub set_headers: Vec<(HeaderName, HeaderValue)>,
+	pub credentials: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +225,21 @@ pub struct CompiledPolicy {
 	rules: Vec<CompiledRule>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleMode {
+	L4,
+	Passthrough,
+	TlsIntercept,
+	Http,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledHttp {
+	methods: Vec<String>,
+	path_prefixes: Vec<String>,
+	authorities: Vec<SniPattern>,
+}
+
 #[derive(Debug, Clone)]
 struct CompiledRule {
 	id: String,
@@ -167,6 +248,9 @@ struct CompiledRule {
 	ports: Vec<u16>,
 	cidrs: Vec<IpNet>,
 	sni: Vec<SniPattern>,
+	mode: RuleMode,
+	http: Option<CompiledHttp>,
+	effects: RuleEffects,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +310,7 @@ impl SniPattern {
 }
 
 impl CompiledRule {
-	fn matches(&self, flow: &FlowInfo<'_>) -> bool {
+	fn matches(&self, flow: &FlowInfo<'_>, connection_phase: bool) -> bool {
 		if !self.protocols.is_empty() && !self.protocols.contains(&flow.protocol) {
 			return false;
 		}
@@ -250,6 +334,72 @@ impl CompiledRule {
 				return false;
 			}
 		}
+		if connection_phase {
+			// A request-level deny rule must not deny the whole connection at
+			// connection establishment; it is applied per request once traffic
+			// is decrypted. Allow rules with HTTP constraints may authorize
+			// connection setup so traffic can reach request-phase evaluation.
+			if self.http.is_some() && self.action == PolicyAction::Deny {
+				return false;
+			}
+			return true;
+		}
+		let Some(http) = &self.http else {
+			if self.mode == RuleMode::TlsIntercept {
+				let Some(req) = flow.http else {
+					return false;
+				};
+				let Some(sni) = flow.sni else {
+					return false;
+				};
+				let Some(authority) = req.authority.map(normalize_sni) else {
+					return false;
+				};
+				return authority == normalize_sni(sni);
+			}
+			return true;
+		};
+		let Some(req) = flow.http else {
+			return false;
+		};
+		if !http.methods.is_empty()
+			&& !http
+				.methods
+				.iter()
+				.any(|method| method == &req.method.to_ascii_uppercase())
+		{
+			return false;
+		}
+		if !http.path_prefixes.is_empty()
+			&& !http
+				.path_prefixes
+				.iter()
+				.any(|prefix| req.path.starts_with(prefix.as_str()))
+		{
+			return false;
+		}
+		let authority = req.authority.map(normalize_sni);
+		if !http.authorities.is_empty() {
+			let Some(authority) = authority.as_deref() else {
+				return false;
+			};
+			if !http
+				.authorities
+				.iter()
+				.any(|pattern| pattern.matches(authority))
+			{
+				return false;
+			}
+		} else if let Some(sni) = flow.sni {
+			let Some(authority) = authority.as_deref() else {
+				return false;
+			};
+			if authority != normalize_sni(sni) {
+				return false;
+			}
+		} else {
+			return false;
+		}
 		true
 	}
 }
@@ -262,12 +412,16 @@ impl CompiledPolicy {
 			Duration::from_secs(doc.ttl_seconds)
 		};
 		let mut rules = Vec::with_capacity(doc.rules.len());
+		let mut seen_ids = HashSet::new();
 		for (idx, rule) in doc.rules.into_iter().enumerate() {
 			let id = if rule.id.is_empty() {
 				format!("rule-{idx}")
 			} else {
 				rule.id
 			};
+			if !seen_ids.insert(id.clone()) {
+				bail!("policy rule id {id:?} is duplicated");
+			}
 			if rule.ports.iter().any(|p| *p == 0) {
 				bail!("policy rule {id:?}: port 0 is not valid");
 			}
@@ -286,6 +440,119 @@ impl CompiledPolicy {
 					SniPattern::parse(pattern).with_context(|| format!("policy rule {id:?}: {pattern:?}"))?,
 				);
 			}
+			let has_http_fields =
+				rule.http.is_some() || !rule.set_headers.is_empty() || !rule.credentials.is_empty();
+			let mode = match rule.inspection {
+				Some(Inspection::Passthrough) => {
+					if rule.sni.is_empty() {
+						bail!("policy rule {id:?}: passthrough inspection requires a non-empty sni");
+					}
+					if has_http_fields {
+						bail!(
+							"policy rule {id:?}: passthrough inspection does not allow http/setHeaders/credentials"
+						);
+					}
+					RuleMode::Passthrough
+				},
+				Some(Inspection::TlsIntercept) => {
+					if rule.sni.is_empty() {
+						bail!("policy rule {id:?}: tlsIntercept inspection requires a non-empty sni");
+					}
+					RuleMode::TlsIntercept
+				},
+				Some(Inspection::Http) => {
+					if !rule.sni.is_empty() {
+						bail!("policy rule {id:?}: http inspection cannot be combined with sni");
+					}
+					if rule.destination_cidrs.is_empty() {
+						bail!("policy rule {id:?}: http inspection requires destinationCidrs");
+					}
+					RuleMode::Http
+				},
+				None => {
+					if !rule.sni.is_empty() {
+						if has_http_fields {
+							RuleMode::TlsIntercept
+						} else {
+							RuleMode::Passthrough
+						}
+					} else if has_http_fields {
+						if rule.destination_cidrs.is_empty() {
+							bail!("policy rule {id:?}: http inspection requires destinationCidrs");
+						}
+						RuleMode::Http
+					} else {
+						RuleMode::L4
+					}
+				},
+			};
+			if matches!(mode, RuleMode::TlsIntercept) && rule.protocols.contains(&Protocol::Udp) {
+				bail!("policy rule {id:?}: tlsIntercept inspection requires TCP");
+			}
+			if matches!(mode, RuleMode::Http)
+				&& (!rule.protocols.contains(&Protocol::Tcp) || rule.protocols.contains(&Protocol::Udp))
+			{
+				bail!("policy rule {id:?}: http inspection requires protocols: [tcp]");
+			}
+			let compiled_http = match rule.http {
+				Some(http) => {
+					let mut methods = Vec::with_capacity(http.methods.len());
+					for method in http.methods {
+						let method = method.trim().to_ascii_uppercase();
+						if method.is_empty() {
+							bail!("policy rule {id:?}: empty HTTP method");
+						}
+						methods.push(method);
+					}
+					let mut path_prefixes = Vec::with_capacity(http.path_prefixes.len());
+					for prefix in http.path_prefixes {
+						let prefix = prefix.trim().to_string();
+						if !prefix.starts_with('/') {
+							bail!("policy rule {id:?}: path prefix {prefix:?} must start with '/'");
+						}
+						path_prefixes.push(prefix);
+					}
+					let mut authorities = Vec::with_capacity(http.authorities.len());
+					for pattern in &http.authorities {
+						authorities.push(
+							SniPattern::parse(pattern)
+								.with_context(|| format!("policy rule {id:?}: authority {pattern:?}"))?,
+						);
+					}
+					if matches!(mode, RuleMode::Http) && authorities.is_empty() {
+						bail!("policy rule {id:?}: plaintext http inspection requires http.authorities");
+					}
+					Some(CompiledHttp {
+						methods,
+						path_prefixes,
+						authorities,
+					})
+				},
+				None => {
+					if matches!(mode, RuleMode::Http) {
+						bail!(
+							"policy rule {id:?}: plaintext http inspection requires an http match with authorities"
+						);
+					}
+					None
+				},
+			};
+			let mut set_headers = Vec::with_capacity(rule.set_headers.len());
+			for (name, value) in rule.set_headers {
+				let header_name = HeaderName::from_bytes(name.trim().as_bytes())
+					.with_context(|| format!("policy rule {id:?}: invalid header name {name:?}"))?;
+				let header_value = HeaderValue::from_str(&value)
+					.with_context(|| format!("policy rule {id:?}: invalid header value"))?;
+				set_headers.push((header_name, header_value));
+			}
+			let mut credentials = Vec::with_capacity(rule.credentials.len());
+			for credential in rule.credentials {
+				let credential = credential.trim().to_string();
+				if credential.is_empty() {
+					bail!("policy rule {id:?}: credential name must not be empty");
+				}
+				credentials.push(credential);
+			}
 			rules.push(CompiledRule {
 				id,
 				action: rule.action,
@@ -293,6 +560,12 @@ impl CompiledPolicy {
 				ports: rule.ports,
 				cidrs,
 				sni,
+				mode,
+				http: compiled_http,
+				effects: RuleEffects {
+					set_headers,
+					credentials,
+				},
 			});
 		}
 		Ok(Self {
@@ -304,10 +577,20 @@ impl CompiledPolicy {
 		})
 	}
 
+	/// Evaluate at connection establishment (before HTTP request parsing).
+	pub fn evaluate_connection(&self, flow: &FlowInfo<'_>) -> Decision {
+		self.evaluate_with_phase(flow, true)
+	}
+
+	/// Evaluate including HTTP request constraints (request phase).
 	pub fn evaluate(&self, flow: &FlowInfo<'_>) -> Decision {
+		self.evaluate_with_phase(flow, false)
+	}
+
+	fn evaluate_with_phase(&self, flow: &FlowInfo<'_>, connection_phase: bool) -> Decision {
 		let mut allow: Option<&CompiledRule> = None;
 		for rule in &self.rules {
-			if !rule.matches(flow) {
+			if !rule.matches(flow, connection_phase) {
 				continue;
 			}
 			match rule.action {
@@ -325,14 +608,17 @@ impl CompiledPolicy {
 			}
 		}
 		if let Some(rule) = allow {
-			let target = if !rule.sni.is_empty() {
-				let host = normalize_sni(flow.sni.unwrap_or_default());
-				DialTarget::Sni {
-					host,
+			let target = match rule.mode {
+				RuleMode::L4 => DialTarget::Original(flow.destination),
+				RuleMode::Passthrough => DialTarget::Sni {
+					host: normalize_sni(flow.sni.unwrap_or_default()),
 					port: flow.destination.port(),
-				}
-			} else {
-				DialTarget::Original(flow.destination)
+				},
+				RuleMode::TlsIntercept => DialTarget::TlsIntercept {
+					host: normalize_sni(flow.sni.unwrap_or_default()),
+					port: flow.destination.port(),
+				},
+				RuleMode::Http => DialTarget::HttpOriginal(flow.destination),
 			};
 			return Decision::Allow {
 				rule: rule.id.clone(),
@@ -349,6 +635,14 @@ impl CompiledPolicy {
 				reason: "no matching rule (default deny)".to_string(),
 			},
 		}
+	}
+
+	pub fn rule_effects(&self, rule_id: &str) -> Option<&RuleEffects> {
+		self
+			.rules
+			.iter()
+			.find(|rule| rule.id == rule_id)
+			.map(|rule| &rule.effects)
 	}
 }
 
@@ -514,6 +808,7 @@ mod tests {
 			protocol: proto,
 			destination: dst.parse().unwrap(),
 			sni,
+			http: None,
 		}
 	}
 
@@ -722,5 +1017,246 @@ mod tests {
 			"second lookup should hit the cache"
 		);
 		server.abort();
+	}
+
+	#[test]
+	fn tls_intercept_rule_matches_per_request_http_constraints() {
+		let p = policy(vec![serde_json::json!({
+			"id": "openai-mitm",
+			"action": "allow",
+			"protocols": ["tcp"],
+			"ports": [443],
+			"sni": ["api.openai.com"],
+			"inspection": "tlsIntercept",
+			"http": {
+				"methods": ["POST"],
+				"pathPrefixes": ["/v1/"],
+				"authorities": ["api.openai.com"]
+			},
+			"setHeaders": {"X-Sandswap": "mitm"},
+			"credentials": ["openai"]
+		})]);
+		let connection_flow = FlowInfo {
+			protocol: Protocol::Tcp,
+			destination: "198.51.100.1:443".parse().unwrap(),
+			sni: Some("api.openai.com"),
+			http: None,
+		};
+		match p.evaluate_connection(&connection_flow) {
+			Decision::Allow {
+				target: DialTarget::TlsIntercept { host, port },
+				..
+			} => {
+				assert_eq!(host, "api.openai.com");
+				assert_eq!(port, 443);
+			},
+			other => panic!("unexpected connection decision: {other:?}"),
+		}
+
+		let request_flow = FlowInfo {
+			protocol: Protocol::Tcp,
+			destination: "198.51.100.1:443".parse().unwrap(),
+			sni: Some("api.openai.com"),
+			http: Some(HttpFlow {
+				method: "POST",
+				path: "/v1/chat/completions",
+				authority: Some("api.openai.com"),
+			}),
+		};
+		let decision = p.evaluate(&request_flow);
+		let Decision::Allow { rule, .. } = decision else {
+			panic!("expected allow, got {decision:?}");
+		};
+		let effects = p.rule_effects(&rule).expect("effects");
+		assert_eq!(effects.set_headers.len(), 1);
+		assert_eq!(effects.credentials, vec!["openai".to_string()]);
+
+		let wrong_method = FlowInfo {
+			http: Some(HttpFlow {
+				method: "GET",
+				path: "/v1/chat/completions",
+				authority: Some("api.openai.com"),
+			}),
+			..request_flow
+		};
+		assert!(matches!(p.evaluate(&wrong_method), Decision::Deny { .. }));
+
+		let wrong_path = FlowInfo {
+			http: Some(HttpFlow {
+				method: "POST",
+				path: "/v2/chat",
+				authority: Some("api.openai.com"),
+			}),
+			..request_flow
+		};
+		assert!(matches!(p.evaluate(&wrong_path), Decision::Deny { .. }));
+
+		let wrong_authority = FlowInfo {
+			http: Some(HttpFlow {
+				method: "POST",
+				path: "/v1/chat/completions",
+				authority: Some("evil.example.com"),
+			}),
+			..request_flow
+		};
+		assert!(matches!(
+			p.evaluate(&wrong_authority),
+			Decision::Deny { .. }
+		));
+	}
+
+	#[test]
+	fn tls_intercept_defaults_authority_to_sni() {
+		let p = policy(vec![serde_json::json!({
+			"id": "sni-default-authority",
+			"action": "allow",
+			"protocols": ["tcp"],
+			"ports": [443],
+			"sni": ["api.example.com"],
+			"inspection": "tlsIntercept"
+		})]);
+		let base = FlowInfo {
+			protocol: Protocol::Tcp,
+			destination: "198.51.100.1:443".parse().unwrap(),
+			sni: Some("api.example.com"),
+			http: Some(HttpFlow {
+				method: "GET",
+				path: "/",
+				authority: Some("api.example.com"),
+			}),
+		};
+		assert!(matches!(p.evaluate(&base), Decision::Allow { .. }));
+		let spoofed = FlowInfo {
+			http: Some(HttpFlow {
+				method: "GET",
+				path: "/",
+				authority: Some("evil.example.com"),
+			}),
+			..base
+		};
+		assert!(matches!(p.evaluate(&spoofed), Decision::Deny { .. }));
+	}
+
+	#[test]
+	fn plaintext_http_inspection_rules_are_validated() {
+		let missing_cidr: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [80],
+				"inspection": "http",
+				"http": {"authorities": ["example.com"]}
+			}]
+		}))
+		.unwrap();
+		assert!(CompiledPolicy::compile(missing_cidr, Duration::from_secs(30)).is_err());
+
+		let missing_authorities: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [80],
+				"destinationCidrs": ["203.0.113.0/24"],
+				"inspection": "http",
+				"http": {"pathPrefixes": ["/public/"]}
+			}]
+		}))
+		.unwrap();
+		assert!(CompiledPolicy::compile(missing_authorities, Duration::from_secs(30)).is_err());
+
+		let wrong_protocol: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"action": "allow",
+				"protocols": ["udp"],
+				"ports": [80],
+				"destinationCidrs": ["203.0.113.0/24"],
+				"inspection": "http",
+				"http": {"authorities": ["example.com"]}
+			}]
+		}))
+		.unwrap();
+		assert!(CompiledPolicy::compile(wrong_protocol, Duration::from_secs(30)).is_err());
+
+		let passthrough_effects: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [443],
+				"sni": ["example.com"],
+				"setHeaders": {"X-Test": "1"}
+			}]
+		}))
+		.unwrap();
+		// HTTP fields on an SNI rule default to tlsIntercept, so this is valid.
+		assert!(CompiledPolicy::compile(passthrough_effects, Duration::from_secs(30)).is_ok());
+
+		let explicit_passthrough_effects: PolicyDocument = serde_json::from_value(serde_json::json!({
+			"rules": [{
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [443],
+				"sni": ["example.com"],
+				"inspection": "passthrough",
+				"setHeaders": {"X-Test": "1"}
+			}]
+		}))
+		.unwrap();
+		assert!(
+			CompiledPolicy::compile(explicit_passthrough_effects, Duration::from_secs(30)).is_err()
+		);
+	}
+
+	#[test]
+	fn http_deny_rule_does_not_deny_connection_setup() {
+		let p = policy(vec![
+			serde_json::json!({
+				"id": "allow-mitm",
+				"action": "allow",
+				"protocols": ["tcp"],
+				"ports": [443],
+				"sni": ["example.com"],
+				"inspection": "tlsIntercept"
+			}),
+			serde_json::json!({
+				"id": "deny-admin",
+				"action": "deny",
+				"protocols": ["tcp"],
+				"ports": [443],
+				"sni": ["example.com"],
+				"inspection": "tlsIntercept",
+				"http": {"pathPrefixes": ["/admin"]}
+			}),
+		]);
+		let connection_flow = FlowInfo {
+			protocol: Protocol::Tcp,
+			destination: "198.51.100.1:443".parse().unwrap(),
+			sni: Some("example.com"),
+			http: None,
+		};
+		assert!(matches!(
+			p.evaluate_connection(&connection_flow),
+			Decision::Allow {
+				target: DialTarget::TlsIntercept { .. },
+				..
+			}
+		));
+		let admin = FlowInfo {
+			http: Some(HttpFlow {
+				method: "GET",
+				path: "/admin/x",
+				authority: Some("example.com"),
+			}),
+			..connection_flow
+		};
+		assert!(matches!(p.evaluate(&admin), Decision::Deny { .. }));
+		let ok = FlowInfo {
+			http: Some(HttpFlow {
+				method: "GET",
+				path: "/public",
+				authority: Some("example.com"),
+			}),
+			..connection_flow
+		};
+		assert!(matches!(p.evaluate(&ok), Decision::Allow { .. }));
 	}
 }

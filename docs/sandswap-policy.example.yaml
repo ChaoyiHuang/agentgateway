@@ -20,6 +20,19 @@ selectors:
           protocols: [tcp]
           ports: [443]
           sni: ["api.openai.com", "*.openai.com"]
+        - id: openai-mitm
+          action: allow
+          protocols: [tcp]
+          ports: [443]
+          sni: ["api.openai.com"]
+          inspection: tlsIntercept
+          http:
+            methods: [POST]
+            pathPrefixes: ["/v1/"]
+            authorities: ["api.openai.com"]
+          setHeaders:
+            X-Sandswap: "1"
+          credentials: ["openai"]
         - id: dns
           action: allow
           protocols: [udp, tcp]
