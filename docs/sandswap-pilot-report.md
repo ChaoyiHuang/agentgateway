@@ -25,8 +25,10 @@ Integration architecture, core hooks, crate layout, and development workflow:
     (UDP), policy route `fwmark 0x1 lookup 100` + `local ::/0 dev lo table
     100`, forwarding enabled, and a fail-closed forward drop for the sandbox
     prefix.
-- `sandswap-policyd` (127.0.0.1:18080, inside the egress namespace) and
-  `agentgateway` fork (with `sandswap` crate egress runtime) run as systemd
+- The egress gateway role runs in the `sandswap-egress` namespace, separate
+  from sandlot, emulating a dedicated agentgateway host.
+  `sandswap-policyd` (127.0.0.1:18080, inside the egress namespace) and the
+  `agentgateway` fork with its in-process `sandswap` runtime run as systemd
   units `sandswap-egress-policyd.service` and
   `sandswap-egress-gateway.service`; TPROXY/namespace setup is
   `sandswap-egress-tproxy.service`.

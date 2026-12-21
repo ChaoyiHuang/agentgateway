@@ -11,6 +11,8 @@ workspace crates with a small set of hooks in the agentgateway core:
 
 - `crates/sandswap`: identity parsing, policy client, transparent TCP/UDP,
   SNI passthrough, HTTPS interception, HTTP L7, metrics, audit, rate limits.
+  This crate is compiled into agentgateway; its runtime runs in-process on
+  the agentgateway (egress gateway) host, not on the Sandlot host.
 - `crates/sandswap-policyd`: standalone dynamic policy service.
 - Agentgateway core: config parsing, `SourceContext.sandswap` for CEL, and
   runtime startup/shutdown. Built-in LLM/MCP routing is not used for egress.
@@ -18,12 +20,14 @@ workspace crates with a small set of hooks in the agentgateway core:
 ## Data flow
 
 ```text
-sandbox
+sandbox on Sandlot node
   │  source IPv6 IID carries identity (stamped by sandlot TAP SNAT)
+  │  site prefix routed to the egress gateway cluster
   ▼
-TPROXY on the egress gateway host (TCP 15080 / UDP 15081)
+Egress gateway host (agentgateway machine)
+  TPROXY (TCP 15080 / UDP 15081)
   ▼
-sandswap runtime
+agentgateway in-process sandswap runtime (agentgateway host, not Sandlot host)
   ├─ identify(source IPv6) → deployment/agent/sandfs/epoch
   ├─ fetch policy from sandswap-policyd (cached, fail-closed default deny)
   ├─ L4 protocol/port/CIDR/DNS checks, per-identity rate limit
@@ -85,11 +89,13 @@ Standalone policy service:
 
 ## Runtime modes
 
-1. **Integrated gateway**: set `config.sandswap`; agentgateway starts the
-   egress runtime at boot and exposes `source.sandswap` to CEL for other
-   gateway traffic.
+1. **Integrated gateway**: set `config.sandswap`; agentgateway on the
+   egress gateway (agentgateway) host starts its in-process `sandswap` egress
+   runtime at boot and exposes `source.sandswap` to CEL for other gateway
+   traffic.
 2. **Standalone egress process**: run the `egress-server` example or embed the
-   `sandswap` crate in another process; only `sandswap-policyd` is required.
+   `sandswap` crate in another process on the egress gateway host; only
+   `sandswap-policyd` is required.
 
 Deployment topology and TPROXY/nftables setup are documented in
 [sandswap.md](sandswap.md#deployment-centralized-egress-cluster).
@@ -99,11 +105,13 @@ not on the sandlot nodes:
 
 - **Sandlot nodes** stamp the identity into the guest source IPv6 address on
   the TAP and route the sandbox site prefix to the egress gateway cluster.
-  They do not run agentgateway, `sandswap-policyd`, or TPROXY rules.
-- **Egress gateway hosts** run agentgateway with the `sandswap` runtime and
-  the TPROXY interception rules; they do not run sandlot. Outbound connections
-  originate from the gateway host, and replies are relayed back to the
-  sandbox source address.
+  They do not run agentgateway, its in-process `sandswap` runtime,
+  `sandswap-policyd`, or TPROXY rules.
+- **Egress gateway hosts (agentgateway machines)** run agentgateway with its
+  in-process `sandswap` runtime and the TPROXY interception rules; the
+  `sandswap` runtime belongs to agentgateway on this host, not to the Sandlot
+  host. They do not run sandlot. Outbound connections originate from the
+  gateway host, and replies are relayed back to the sandbox source address.
 - `sandswap-policyd` can run on the gateway host or as a separate policy
   service (HTTP or TLS/mTLS with bearer token).
 

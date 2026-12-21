@@ -12,8 +12,10 @@ This downstream fork integrates Sandswap's IPv6-carried sandbox identity
   metadata/loopback/link-local block list.
 - Sandswap logic lives in `crates/sandswap`; agentgateway core hooks are
   limited to config parsing, `SourceContext.sandswap`, and starting the
-  runtime at gateway startup. Built-in agentgateway LLM/MCP routing is not
-  required and stays unused for egress.
+  in-process runtime at gateway startup. The `sandswap` runtime is part of
+  the agentgateway process and runs on the agentgateway host (egress gateway
+  host), not on the Sandlot host. Built-in agentgateway LLM/MCP routing is
+  not required and stays unused for egress.
 
 ## Configuration
 
@@ -250,13 +252,15 @@ cluster:
 
 - **Sandlot nodes**: run sandlot/sandvmm, stamp the identity into the guest
   source IPv6 address on the TAP, and route the sandbox site prefix to the
-  egress gateway cluster. They do not run agentgateway, `sandswap-policyd`, or
-  TPROXY rules.
-- **Egress gateway hosts**: run agentgateway with the `sandswap` runtime and
-  the TPROXY interception rules. They do not run sandlot. `sandswap-policyd`
-  can run on the gateway host or as a separate policy service; outbound
-  connections originate from the egress gateway, and return traffic is
-  relayed back to the sandbox source address.
+  egress gateway cluster. They do not run agentgateway, its in-process
+  `sandswap` runtime, `sandswap-policyd`, or TPROXY rules.
+- **Egress gateway hosts (agentgateway machines)**: run agentgateway with its
+  in-process `sandswap` runtime and the TPROXY interception rules. The
+  `sandswap` runtime executes inside agentgateway on this host, not on the
+  Sandlot host. They do not run sandlot. `sandswap-policyd` can run on the
+  gateway host or as a separate policy service; outbound connections originate
+  from the egress gateway, and return traffic is relayed back to the sandbox
+  source address.
 
 Sandlot nodes route the sandbox site prefix to the egress gateway cluster
 (ECMP/anycast; one flow lands on one gateway). The gateway node intercepts the
