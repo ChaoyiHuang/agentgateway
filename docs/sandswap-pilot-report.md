@@ -3,6 +3,9 @@
 Real end-to-end pilot of the Sandswap fork egress gateway on a single host
 using the Sandswap binaries from `output/` (no Kubernetes).
 
+Integration architecture, core hooks, crate layout, and development workflow:
+[sandswap-integration.md](sandswap-integration.md).
+
 ## Topology
 
 - Sandswap single-node deployment: `deploy/baremetal/deploy-single-node.sh
