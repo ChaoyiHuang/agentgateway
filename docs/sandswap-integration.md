@@ -21,7 +21,7 @@ workspace crates with a small set of hooks in the agentgateway core:
 sandbox
   │  source IPv6 IID carries identity (stamped by sandlot TAP SNAT)
   ▼
-TPROXY (TCP 15080 / UDP 15081, egress namespace)
+TPROXY on the egress gateway host (TCP 15080 / UDP 15081)
   ▼
 sandswap runtime
   ├─ identify(source IPv6) → deployment/agent/sandfs/epoch
@@ -92,9 +92,24 @@ Standalone policy service:
    `sandswap` crate in another process; only `sandswap-policyd` is required.
 
 Deployment topology and TPROXY/nftables setup are documented in
-[sandswap.md](sandswap.md#deployment-centralized-egress-cluster). The pilot
-runs the data plane in a dedicated network namespace reached after sandlot's
-TAP identity SNAT, without Kubernetes.
+[sandswap.md](sandswap.md#deployment-centralized-egress-cluster).
+
+In the centralized topology, agentgateway runs on the egress gateway host(s),
+not on the sandlot nodes:
+
+- **Sandlot nodes** stamp the identity into the guest source IPv6 address on
+  the TAP and route the sandbox site prefix to the egress gateway cluster.
+  They do not run agentgateway, `sandswap-policyd`, or TPROXY rules.
+- **Egress gateway hosts** run agentgateway with the `sandswap` runtime and
+  the TPROXY interception rules; they do not run sandlot. Outbound connections
+  originate from the gateway host, and replies are relayed back to the
+  sandbox source address.
+- `sandswap-policyd` can run on the gateway host or as a separate policy
+  service (HTTP or TLS/mTLS with bearer token).
+
+The single-host pilot co-locates the sandlot and egress roles in separate
+network namespaces on one machine to emulate the separated layout; it does
+not require Kubernetes.
 
 ## Adding a capability
 

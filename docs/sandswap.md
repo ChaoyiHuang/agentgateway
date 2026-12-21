@@ -245,7 +245,20 @@ Rule semantics:
 
 ## Deployment (centralized egress cluster)
 
-Sandswap hosts route the sandbox site prefix to the egress gateway cluster
+The centralized topology separates the Sandlot nodes from the egress gateway
+cluster:
+
+- **Sandlot nodes**: run sandlot/sandvmm, stamp the identity into the guest
+  source IPv6 address on the TAP, and route the sandbox site prefix to the
+  egress gateway cluster. They do not run agentgateway, `sandswap-policyd`, or
+  TPROXY rules.
+- **Egress gateway hosts**: run agentgateway with the `sandswap` runtime and
+  the TPROXY interception rules. They do not run sandlot. `sandswap-policyd`
+  can run on the gateway host or as a separate policy service; outbound
+  connections originate from the egress gateway, and return traffic is
+  relayed back to the sandbox source address.
+
+Sandlot nodes route the sandbox site prefix to the egress gateway cluster
 (ECMP/anycast; one flow lands on one gateway). The gateway node intercepts the
 prefix with TPROXY, preserving the original source (identity) and original
 destination:
