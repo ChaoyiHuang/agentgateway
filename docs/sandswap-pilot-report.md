@@ -1,8 +1,7 @@
 # Sandswap internal production pilot report
 
 Real end-to-end pilot of the Sandswap fork egress gateway on a single host
-using the Sandswap binaries from `output/` (no Kubernetes), with sandlot
-updated to a build containing the fixes merged in sandswap PR #126.
+using the Sandswap binaries from `output/` (no Kubernetes).
 
 ## Topology
 
@@ -12,9 +11,6 @@ updated to a build containing the fixes merged in sandswap PR #126.
 - Guest network: `backend: routed-ipv6`, `v6_prefix: fd00:5341:4e01::/48`,
   `iid_template: agent:32,sandfs:32`, `require_egress_binding: true`,
   `vm_to_vm: deny`, `egress_baseline: on`, `bind_backend` disabled (default).
-  The pilot runs a sandlot binary built from the fix commit merged in
-  sandswap PR #126 (issues #124, #125; see "Findings") so neither the
-  Carrier A binding-region workaround nor the anycast-route guard is needed.
 - Egress data plane runs in a dedicated network namespace
   `sandswap-egress` (systemd `NetworkNamespacePath`), connected by veth
   `veth-egw` <-> `veth-egw-ns` (`fd00:5341:4eaa::/64`).
@@ -30,8 +26,7 @@ updated to a build containing the fixes merged in sandswap PR #126.
   `agentgateway` fork (with `sandswap` crate egress runtime) run as systemd
   units `sandswap-egress-policyd.service` and
   `sandswap-egress-gateway.service`; TPROXY/namespace setup is
-  `sandswap-egress-tproxy.service`. The former anycast-route workaround
-  (`sandswap-egress-anycast-guard.service`) is disabled.
+  `sandswap-egress-tproxy.service`.
 - Test origin for validation: network namespace `pilot-origin` with veth
   `veth-origin` (`2001:db8::1/64`) <-> `veth-origin-srv`
   (`2001:db8::2/64`), running an HTTP origin `2001:db8::2:8080`, UDP echo
@@ -57,39 +52,17 @@ updated to a build containing the fixes merged in sandswap PR #126.
 | HTTPS MITM L7 deny (`/v2/test`): HTTP 403 `sandswap egress denied`; audit decision deny with method/path/authority | Pass |
 | Audit logs: `sandswap::audit` events carry agent/sandfs identity, destination, SNI, rule, decision, HTTP attributes | Pass |
 | Prometheus metrics (`[fd00:5341:4eaa::2]:15090/metrics`): tcp allowed/denied, UDP datagrams/sessions, policy lookups, MITM handshakes, HTTP requests/denials | Pass |
-| Post-fix rerun with fixed sandlot (merged in PR #126): `bind_backend` off, anycast guard disabled; mount stamp present with fresh epoch, guest TCP HTTP 200 `PILOT-OK`, HTTPS MITM `/v1/test` 200 with injected headers/credential and `/v2/test` 403, no global `anycast <subnet>::` route on the TAP | Pass |
 
 Note: busybox `wget --no-check-certificate` in the `rootfs:v1` template
 stalled during the TLS handshake against the MITM listener (client-side
 TLS implementation limitation); the standard Ubuntu template with `curl`
 completed TLS interception and L7 enforcement correctly.
 
-## Findings (fixed in Sandswap)
-
-1. **Carrier B stamp skipped when Carrier A binding backend is off** —
-   fixed and merged in sandswap PR #126 (issue #124). `publishBindingLocked` now runs
-   `SetMountIdentity` with a fresh epoch when `h.bind == nil`, and
-   `initBindingSlot` seeds `bindEpoch` without a binding region. Pilot
-   workaround `bind_backend: shm` is no longer used.
-2. **Guest boot address collides with host subnet-router anycast route** —
-   fixed and merged in sandswap PR #126 (issue #125). Provision and Reclaim now remove
-   the host's automatic local `anycast <subnet>::` route for each TAP's
-   `/64` via rtnetlink, so return traffic to the guest boot address
-   `<subnet>::` is forwarded out the TAP. Pilot workaround
-   `sandswap-egress-anycast-guard.service` is disabled.
-3. **SNAT order vs TPROXY placement** — the identity SNAT is installed in
-   postrouting on the sandlot TAP; a TPROXY rule on the same host namespace
-   sees the pre-SNAT boot address. Routing sandbox prefix traffic to a
-   separate egress namespace (policy route after SNAT) yields the stamped
-   identity address at the TPROXY ingress, matching the centralized egress
-   gateway topology.
-
 ## Operational notes for this pilot host
 
 - Services: `sandswap-gateway`, `sandswap-sandlot`,
   `sandswap-egress-tproxy`, `sandswap-egress-policyd`,
-  `sandswap-egress-gateway` (`sandswap-egress-anycast-guard` disabled after
-  the sandswap fix merged).
+  `sandswap-egress-gateway`.
 - Configs: `/etc/sandswap/{gateway,sandlot,egress-gateway,egress-policy}.yaml`;
   test CA/leaf files under `/etc/sandswap/pilot-tls/`; test credential
   `pilot-secret` in `egress-gateway.yaml` must be replaced with a real secret
